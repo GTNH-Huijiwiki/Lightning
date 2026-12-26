@@ -707,6 +707,7 @@ export interface KernelSceneDeclaration {
   readonly rules: readonly (string | Readonly<{ id: string; order?: number }>)[]
   readonly label?: string
   readonly durationMs?: number
+  readonly extensions?: Readonly<Record<string, unknown>>
 }
 
 export interface ProjectionDiagnostic {
@@ -885,7 +886,7 @@ export function projectMultiblockBody(declaration: KernelDeclarationProjection):
 }
 
 /**
- * 多方块文档的 `frames` —— **全部声明帧**，每帧不带 `structure`。
+ * 多方块文档的 `frames` 保留全部声明帧。源文件附带的参考网格仅供存盘。
  *
  * ## 修掉的一处**真实丢失**
  *
@@ -909,17 +910,15 @@ export function projectMultiblockBody(declaration: KernelDeclarationProjection):
  * 故正确形态是**产出全部声明帧且不带 `structure`** —— 与旧语义逐字段对齐。
  * 先前的"1 帧"不是设计边界，是**丢失**。
  *
- * ## 为什么一个 `structure` 都不写
- *
- * 文件里那 432 帧一个都没有 `structure`（实测）。写进去会让"声明帧"伪装成
- * "渲染帧"，并让 `frameCount` 与"可渲染帧数"混淆 —— 而渲染帧的载体是
- * 帧为主形态的 `frames[].structure`（那条路径由 ① 段产出，不受本函数影响）。
+ * 旧文件的帧扩展可能含 `structure`，其格子下标引用原文件调色板。
+ * 渲染投影会按当前装配结果重新编号，只能使用本次装配生成的网格。
  *
  * 字段顺序与旧 `serialize()` 一致（`index`/`label`/`durationMs` 打底，再写声明字段），
  * 使往返产物与旧产物**逐键可比**。
  */
 function projectMultiblockScenes(
   declaration: KernelDeclarationProjection,
+  mode: 'save' | 'render',
 ): Record<string, unknown>[] {
   return declaration.scenes.map((f, i) => {
     // ## 场景的 `label`/`durationMs` 是**声明**事实，不是时间轴事实
@@ -930,6 +929,7 @@ function projectMultiblockScenes(
     // 于是即使有人把一条帧轴塞进内核内容，场景清单也不会跟着变（判据见
     // `kernelProjection.test.ts` 的"场景清单不读内核帧时长轴"）。
     const frame: Record<string, unknown> = {
+      ...(mode === 'save' ? f.extensions : undefined),
       index: typeof f.index === 'number' ? f.index : i,
       label: f.label ?? null,
       durationMs:
@@ -1450,7 +1450,9 @@ export function projectKernelDocument(input: KernelProjectionInput): ProjectedDo
     // 多方块的 `frames` 键承载的是**场景**（变体存储原语，契约 §5.3）：修正后由
     // `declaration.scenes` **全部**产出（见 `projectMultiblockScenes`），
     // 故这里不再需要"合并声明帧到投影帧上"——那正是把 432 帧塌成 1 帧的旧做法。
-    const declarationScenes = projectMultiblockScenes(input.multiblockDeclaration)
+    const declarationScenes = projectMultiblockScenes(
+      input.multiblockDeclaration, input.renderView === undefined ? 'save' : 'render',
+    )
     // ── 渲染视图模式：网格注入帧、**不**写多方块节点（见 `renderView` 的说明） ──
     //
     // 旧实现是 `buildMultiblockRenderView(doc, result, frameIndex)`：把装配出的

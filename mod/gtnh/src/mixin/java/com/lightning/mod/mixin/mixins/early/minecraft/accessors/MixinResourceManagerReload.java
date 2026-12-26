@@ -19,10 +19,10 @@ import com.lightning.mod.mixin.interfaces.accessors.TextureMapAccessor;
  * 在所有资源重载 listener（含 JABBA 的 generateIcons）执行完毕后，
  * 从 TextureMap 扫描并缓存所有 sprite 帧数据，捕获程序化生成的纹理。
  */
-@Mixin(value = SimpleReloadableResourceManager.class, remap = false)
+@Mixin(SimpleReloadableResourceManager.class)
 public abstract class MixinResourceManagerReload {
 
-    @Inject(method = "notifyReloadListeners", at = @At("TAIL"), remap = false)
+    @Inject(method = "notifyReloadListeners", at = @At("TAIL"))
     private void sde$captureAfterReload(CallbackInfo ci) {
         try {
             Minecraft mc = Minecraft.getMinecraft();

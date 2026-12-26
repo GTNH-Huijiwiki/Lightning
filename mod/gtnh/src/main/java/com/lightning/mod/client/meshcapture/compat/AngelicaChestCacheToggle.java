@@ -2,6 +2,8 @@ package com.lightning.mod.client.meshcapture.compat;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.util.ArrayList;
+import java.util.List;
 
 import com.lightning.mod.client.meshcapture.env.TogglePresence;
 
@@ -30,6 +32,15 @@ public final class AngelicaChestCacheToggle {
     public static final String TARGET_CLASS = "com.gtnewhorizons.angelica.config.AngelicaConfig";
 
     public static final String TARGET_FIELD = "enableTESRChestCache";
+
+    /**
+     * Angelica 2.2+ 中在运行期动态读取的同族 TESR 开关：窗口内若存在则一并临时关闭并在 finally 还原。
+     * <p>
+     * 注意：{@code enableTESRJarCache} / {@code enableTESRBeaconCache} / {@code enableTESRSignCache} /
+     * {@code enableTESRSkullCache} 在 Angelica 2.2.16 与 2.2.53 中仅参与启动期 Mixin 注入选择，运行期修改布尔字段
+     * 不会撤掉已安装的渲染重定向（例如装液神秘时代罐子的缓存重放），需单独在缓存重放入口接入捕获，故不在此处做无效拨动。
+     */
+    static final String[] ADDITIONAL_TARGET_FIELDS = { "enableTESRProviderDispatch" };
 
     private static volatile Field field;
 
@@ -91,12 +102,72 @@ public final class AngelicaChestCacheToggle {
      */
     public static void runWithCacheDisabled(TogglePresence presence, Runnable action) {
         Boolean previous = disableForCapture(presence);
+        List<Field> disabledAdditional = disableAdditionalForCapture(presence);
         try {
             if (action != null) {
                 action.run();
             }
         } finally {
+            restoreAdditional(disabledAdditional);
             restore(previous);
+        }
+    }
+
+    private static List<Field> disableAdditionalForCapture(TogglePresence presence) {
+        if (presence != TogglePresence.PRESENT) {
+            return null;
+        }
+        Field primary = field();
+        if (primary == null) {
+            return null;
+        }
+        Class<?> owner = primary.getDeclaringClass();
+        List<Field> disabled = null;
+        for (String name : ADDITIONAL_TARGET_FIELDS) {
+            Field sibling = resolveFieldOnClass(owner, name);
+            if (sibling == null) {
+                continue;
+            }
+            try {
+                if (sibling.getBoolean(null)) {
+                    sibling.setBoolean(null, false);
+                    if (disabled == null) {
+                        disabled = new ArrayList<Field>(ADDITIONAL_TARGET_FIELDS.length);
+                    }
+                    disabled.add(sibling);
+                }
+            } catch (Throwable t) {
+                logFailureOnce(name + ": " + String.valueOf(t));
+            }
+        }
+        return disabled;
+    }
+
+    private static void restoreAdditional(List<Field> disabled) {
+        if (disabled == null) {
+            return;
+        }
+        for (int i = disabled.size() - 1; i >= 0; i--) {
+            Field f = disabled.get(i);
+            try {
+                f.setBoolean(null, true);
+            } catch (Throwable t) {
+                logFailureOnce(f.getName() + ": " + String.valueOf(t));
+            }
+        }
+    }
+
+    private static Field resolveFieldOnClass(Class<?> target, String fieldName) {
+        try {
+            Field f = target.getField(fieldName);
+            boolean usable = Modifier.isStatic(f.getModifiers()) && f.getType() == boolean.class;
+            if (!usable) {
+                return null;
+            }
+            f.setAccessible(true);
+            return f;
+        } catch (Throwable t) {
+            return null;
         }
     }
 

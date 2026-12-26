@@ -64,26 +64,6 @@ export function createEnvelopeParser(registry: ParserRegistryImpl): DocumentPars
   }
 }
 
-/**
- * World 形态「跨帧调色板提升」的**逆运算**（`format-scene-file.md` §2 / §3）。
- *
- * 契约把 World 的 `blockPalette` 放在**顶层**（`liftBlockPaletteToRoot` 产出、帧内移除），
- * 而 `RuntimeDocument.fromV2Plain` 只在**帧内** `structure.blockPalette` 存在时才建网格。
- * 缺这一步 ⇒ 合规产物装载后帧网格为 null ⇒ 装配以 `unsupportedDocumentShape` 拒绝。
- *
- * 判据（幂等）：帧内已有表 ⇒ 原样返回；顶层无表 ⇒ 原样返回（让下游如实失败，不伪造空表）。
- *
- * ⚠️ 临时的落点：本函数挂在旧载体解析链上。`RuntimeDocument` 退出生产后，
- * 「顶层共享表 → 各对象自己的调色板」属于「plain → 内核文档」的导入投影，本函数随之删除。
- */
-function withWorldRootPalette(structure: unknown, rootPalette: unknown): unknown {
-  if (structure === null || typeof structure !== 'object' || Array.isArray(structure)) return structure
-  if (!Array.isArray(rootPalette) || rootPalette.length === 0) return structure
-  const st = structure as Record<string, unknown>
-  if (Array.isArray(st.blockPalette)) return structure
-  return { ...st, blockPalette: rootPalette }
-}
-
 export const WorldParser: DocumentParser = {
   formatName: 'World',
   detect(raw: unknown): boolean {
@@ -96,6 +76,17 @@ export const WorldParser: DocumentParser = {
     const frames = world.frames as unknown[] | undefined
     if (!frames?.length) return null
 
+    // 工作台保存的 World 同时带有编辑器的 meta、annotations 和 labels。
+    // 保留这些字段及扩展，展示字段仍以 World 根级为准。
+    if (Array.isArray(world.blockPalette) && Array.isArray(world.annotations) && Array.isArray(world.labels) &&
+        world.meta && typeof world.meta === 'object' && !Array.isArray(world.meta)) {
+      const meta = { ...world.meta } as Record<string, unknown>
+      if (typeof world.label === 'string') meta.name = world.label
+      if (typeof world.author === 'string') meta.author = world.author
+      if (typeof world.description === 'string') meta.description = world.description
+      return RuntimeDocument.fromV2Plain({ ...world, meta })
+    }
+
     const v2: Record<string, unknown> = {
       format_version: '2.0',
       id: (world.id as string) ?? '',
@@ -107,16 +98,8 @@ export const WorldParser: DocumentParser = {
         tags: [],
         origin: { x: 0, y: 0, z: 0 },
       },
-      frames: frames.map((f: unknown, i: number) => {
-        const frame = f as Record<string, unknown>
-        return {
-          index: (frame.index as number) ?? i,
-          label: frame.label as string | undefined,
-          structure: frame.structure === undefined
-            ? undefined
-            : withWorldRootPalette(frame.structure, world.blockPalette),
-        }
-      }),
+      // fromV2Plain 统一解析局部表和根表。这里保留原帧的时长和调色板出处。
+      frames,
       annotations: (world.annotations as unknown[]) ?? [],
       labels: (world.labels as unknown[]) ?? [],
       textureBlobs: world.textureBlobs,

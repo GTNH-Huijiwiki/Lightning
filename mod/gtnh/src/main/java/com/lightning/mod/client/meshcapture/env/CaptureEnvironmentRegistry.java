@@ -38,6 +38,9 @@ public final class CaptureEnvironmentRegistry {
 
     private static volatile CaptureEnvironment cached;
 
+    /** 缓存快照探测时 GL 上下文是否可用；若仅在主菜单无 GL 时缓存，进世界后首次快照须自动刷新。 */
+    private static volatile boolean cachedWithGlAvailable;
+
     private static long generation;
 
     /** 内置探针的原始集合：单测用它把注册表复原，避免用例之间互相污染。 */
@@ -71,13 +74,13 @@ public final class CaptureEnvironmentRegistry {
      * @return 不可变快照；已缓存且未要求重跑时直接返回缓存
      */
     public static CaptureEnvironment snapshot(CaptureProbeContext ctx, boolean force) {
+        CaptureProbeContext effective = ctx != null ? ctx : CaptureProbeContext.unavailable("null_context");
         CaptureEnvironment hit = cached;
-        if (!force && hit != null) {
+        if (!force && hit != null && (!effective.glContextAvailable() || cachedWithGlAvailable)) {
             return hit;
         }
-        CaptureProbeContext effective = ctx != null ? ctx : CaptureProbeContext.unavailable("null_context");
         synchronized (LOCK) {
-            if (!force && cached != null) {
+            if (!force && cached != null && (!effective.glContextAvailable() || cachedWithGlAvailable)) {
                 return cached;
             }
             CaptureEnvironmentFacts facts = new CaptureEnvironmentFacts();
@@ -110,6 +113,7 @@ public final class CaptureEnvironmentRegistry {
             generation++;
             CaptureEnvironment snapshot = facts.toEnvironment(generation);
             cached = snapshot;
+            cachedWithGlAvailable = effective.glContextAvailable();
             return snapshot;
         }
     }
@@ -133,6 +137,7 @@ public final class CaptureEnvironmentRegistry {
     public static void invalidate(String reason) {
         synchronized (LOCK) {
             cached = null;
+            cachedWithGlAvailable = false;
         }
         logBestEffort("[SDE][capture-env] 事实快照已失效，下次探测重跑：%s", String.valueOf(reason));
     }
@@ -149,10 +154,24 @@ public final class CaptureEnvironmentRegistry {
         resetCacheForTesting();
     }
 
+    /** 单测专用：仅用给定探针替换注册表并清掉缓存与代次（避免纯 JVM 单测触发真实 GL/Minecraft 探针）。 */
+    static void setProbesForTesting(CaptureEnvironmentProbe... probes) {
+        PROBES.clear();
+        if (probes != null) {
+            for (CaptureEnvironmentProbe p : probes) {
+                if (p != null) {
+                    PROBES.add(p);
+                }
+            }
+        }
+        resetCacheForTesting();
+    }
+
     /** 单测专用：清掉缓存与代次（不动注册表）。 */
     public static void resetCacheForTesting() {
         synchronized (LOCK) {
             cached = null;
+            cachedWithGlAvailable = false;
             generation = 0L;
         }
     }

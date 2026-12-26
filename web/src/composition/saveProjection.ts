@@ -159,7 +159,8 @@ export function projectKernelSaveView(session: KernelSession | null): SaveProjec
   // 按根级 `cellGrid` 读的既有消费者（"静默的数据变化"，比报错更难发现）。
   // 正解：走 `projectToRuntimeDocument`（投影 + `fromV2Plain` 读回）再 `serialize()`
   // —— 即**与 legacy 保存路径同一个归一化终点**，形状因此逐字节等价。
-  const plain = projected.doc.serialize() as Record<string, unknown>
+  // 投影为每帧新建局部表。只按源文件选择共享或局部编码，绝不复用编辑前的表或网格。
+  const plain = projected.doc.serialize({ paletteSource: session.assemblySourceRootOf() })
   return Object.freeze({
     ok: true,
     plain,

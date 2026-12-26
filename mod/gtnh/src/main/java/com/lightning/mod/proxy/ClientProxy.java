@@ -65,8 +65,8 @@ public class ClientProxy extends CommonProxy {
     }
 
     @Override
-    public void enqueueMeshCapturePayload(String fileName, byte[] utf8Json, boolean writeRaw) {
-        MeshCaptureClient.enqueuePayload(fileName, utf8Json, writeRaw);
+    public void enqueueMeshCapturePayload(long exportId, String fileName, byte[] utf8Json, boolean writeRaw) {
+        MeshCaptureClient.enqueuePayload(exportId, fileName, utf8Json, writeRaw);
     }
 
     @Override

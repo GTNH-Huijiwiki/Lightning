@@ -1,6 +1,6 @@
 import { MAX_PART_COUNT, MULTIPART, PAGE_LIMIT_BYTES, PART } from './constants'
 import { isEnvelopeDoc, isMultipartIndex } from './detect'
-import { jsonPageBytes } from './encoding'
+import { jsonPageBytes, utf8ByteLength } from './encoding'
 import { indexTitle, normalizeBase, partTitle } from './titles'
 
 export interface UploadPage {
@@ -90,13 +90,12 @@ function buildMultipartPlan(base: string, envelope: Record<string, unknown>): Up
   return { mode: 'multipart', base: b, pages, partCount: parts.length }
 }
 
-function buildSinglePlan(base: string, doc: unknown): UploadPlan {
-  const b = normalizeBase(base)
-  return {
-    mode: 'single',
-    base: b,
-    pages: [{ title: indexTitle(b), text: JSON.stringify(doc) }],
-    partCount: 0,
+// 按实际 edit 正文计费。索引保留全部 meta，切分 payload 无法缩小它。
+export function assertUploadPageSizes(plan: UploadPlan): void {
+  for (const page of plan.pages) {
+    if (utf8ByteLength(page.text) > PAGE_LIMIT_BYTES) {
+      throw new Error(`页面「${page.title}」超过 Wiki 页面大小上限，请缩短元数据或缩小结构后重新导出。`)
+    }
   }
 }
 
@@ -113,28 +112,29 @@ export function planUpload(base: string, doc: unknown): UploadPlan {
   if (!b) {
     throw new Error('请填写结构名称（英文/数字，对应 Data:Structures/名称.json）')
   }
-  if (!doc || typeof doc !== 'object') {
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) {
     throw new Error('不是有效的 JSON 对象')
   }
-  if (isMultipartIndex(doc)) {
-    throw new Error('请勿上传分片索引页；请上传完整导出的 JSON 文件')
+  const fmt = (doc as Record<string, unknown>).documentFormat
+  if (fmt === PART || fmt === MULTIPART) {
+    throw new Error('请上传完整场景文件，不要单独上传索引或分片。')
+  }
+  const text = JSON.stringify(doc)
+  if (utf8ByteLength(text) <= PAGE_LIMIT_BYTES) {
+    return { mode: 'single', base: b, pages: [{ title: indexTitle(b), text }], partCount: 0 }
   }
   if (isEnvelopeDoc(doc)) {
-    const env = doc as Record<string, unknown>
-    if (jsonPageBytes(doc) <= PAGE_LIMIT_BYTES) {
-      return buildSinglePlan(b, doc)
-    }
-    const plan = buildMultipartPlan(b, env)
+    const plan = buildMultipartPlan(b, doc as Record<string, unknown>)
     assertPartCountWithinLimit(plan.partCount)
+    assertUploadPageSizes(plan)
     return plan
-  }
-  if (jsonPageBytes(doc) <= PAGE_LIMIT_BYTES) {
-    return buildSinglePlan(b, doc)
   }
   throw new Error(
     'Plain JSON 超过 Wiki 单页上限。请用游戏/工作台导出 Envelope（gzip+base64）后再上传。',
   )
 }
+
+const MAX_CLEANUP_PART_COUNT = 32
 
 export function cleanupTitlesForOverwrite(
   existingIndexDoc: unknown | null,
@@ -146,8 +146,11 @@ export function cleanupTitlesForOverwrite(
   let oldCount = 0
   if (existingIndexDoc && isMultipartIndex(existingIndexDoc)) {
     oldCount = (existingIndexDoc as Record<string, unknown>).partCount as number
-  } else if (knownOldPartCount > 0) {
+  } else if (Number.isInteger(knownOldPartCount) && knownOldPartCount > 0) {
     oldCount = knownOldPartCount
+  }
+  if (oldCount > MAX_CLEANUP_PART_COUNT) {
+    oldCount = MAX_CLEANUP_PART_COUNT
   }
   if (newPlan.mode === 'single') {
     for (let i = 1; i <= oldCount; i++) deleteTitles.push(partTitle(b, i))

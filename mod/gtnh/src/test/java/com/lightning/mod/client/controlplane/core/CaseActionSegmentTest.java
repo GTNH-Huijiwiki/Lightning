@@ -232,6 +232,38 @@ public class CaseActionSegmentTest {
         }
     }
 
+    @Test
+    public void stepOutputsCannotClaimCommandArtifactsButCriteriaAndEvidenceCanReferenceThem() {
+        JsonObject c = minimalCase();
+        JsonArray actions = new JsonArray();
+        JsonObject export = step("cmd.exec", "action/export.json", null);
+        export.add("params", Json.object("command", "/sde export"));
+        actions.add(export);
+        c.add("action", actions);
+        JsonArray reads = new JsonArray();
+        JsonObject read = step("read.blocks", "cmd-exec-log/blocks.json", null);
+        reads.add(read);
+        c.add("read", reads);
+        c.getAsJsonArray("criteria")
+            .get(0)
+            .getAsJsonObject()
+            .getAsJsonObject("params")
+            .addProperty("path", "cmd-exec/demo.json");
+        c.getAsJsonObject("evidence")
+            .getAsJsonArray("expect")
+            .add(Json.object("path", "cmd-exec/demo.json", "role", "cmd-scene-file"));
+        assertNotNull(CaseValidator.validate(Json.toJson(c)));
+
+        for (String path : new String[] { "cmd-exec/demo.json", "cmd-exec", "./CMD-EXEC\\demo.json",
+            "action/../cmd-exec//export-2/./demo.json", "cmd-exec./block_registry.json" }) {
+            export.addProperty("path", path);
+            read.addProperty("path", "read/../cmd-exec/material_registry.json");
+            JsonObject errors = planError(c);
+            assertTrue(path, mentionsField(errors, "action[0].path"));
+            assertTrue(mentionsField(errors, "read[0].path"));
+        }
+    }
+
     /** 路径穿越（绝对路径 / ..）被拒（复用 ArtifactStore.resolveInRun 的同一套判定）。 */
     @Test
     public void actionPathTraversalIsRejected() {

@@ -30,8 +30,9 @@ function msg(s: string): void { feedback.value = s }
 function downloadPlain(): void {
   try { ctx.getOperators().exec('OPERATOR_EXPORT_PLAIN'); msg('已下载 Plain JSON') } catch (e) { msg(formatUnknownError(e)) }
 }
-function downloadEnvelope(): void {
-  try { ctx.getOperators().exec('OPERATOR_EXPORT_ENVELOPE'); msg('已下载 Envelope JSON') } catch (e) { msg(formatUnknownError(e)) }
+async function downloadEnvelope(): Promise<void> {
+  msg('')
+  try { await ctx.getOperators().exec('OPERATOR_EXPORT_ENVELOPE'); msg('已下载 Envelope JSON') } catch (e) { msg(formatUnknownError(e)) }
 }
 async function copyRawJson(): Promise<void> {
   if (!doc.value) return
@@ -247,8 +248,9 @@ async function downloadIso(): Promise<void> {
     msg(formatUnknownError(e))
   }
 }
-function pushToServer(): void {
-  try { ctx.getOperators().exec('OPERATOR_SDE_PUSH'); msg('已同步到 SDE') } catch (e) { msg(formatUnknownError(e)) }
+async function pushToServer(): Promise<void> {
+  msg('')
+  try { await ctx.getOperators().exec('OPERATOR_SDE_PUSH'); msg('已同步到 SDE') } catch (e) { msg(formatUnknownError(e)) }
 }
 </script>
 

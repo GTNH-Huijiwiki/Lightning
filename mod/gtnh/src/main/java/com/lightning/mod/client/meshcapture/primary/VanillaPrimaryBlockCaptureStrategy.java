@@ -39,9 +39,10 @@ public final class VanillaPrimaryBlockCaptureStrategy implements BlockPrimaryCap
         int wx = ctx.getWx();
         int wy = ctx.getWy();
         int wz = ctx.getWz();
-        MeshCaptureRenderPreparation.beforeBlockRender(rb);
-        if (!renderDualForgeWorldPassIfNeeded(rb, b, wx, wy, wz)) {
-            rb.renderBlockByRenderType(b, wx, wy, wz);
+        try (MeshCaptureRenderPreparation.Scope ignored = MeshCaptureRenderPreparation.enterBlockRender(rb)) {
+            if (!renderDualForgeWorldPassIfNeeded(rb, b, wx, wy, wz)) {
+                rb.renderBlockByRenderType(b, wx, wy, wz);
+            }
         }
     }
 

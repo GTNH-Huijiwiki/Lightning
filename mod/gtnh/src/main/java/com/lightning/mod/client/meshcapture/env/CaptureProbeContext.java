@@ -54,7 +54,12 @@ public final class CaptureProbeContext {
 
     /** 单测用：不触碰任何客户端状态的上下文。 */
     public static CaptureProbeContext forTesting(long sessionId) {
-        return new CaptureProbeContext(false, false, sessionId, "testing");
+        return forTesting(sessionId, false);
+    }
+
+    /** 单测用：显式指定 GL 是否可用的上下文（不触碰客户端状态）。 */
+    static CaptureProbeContext forTesting(long sessionId, boolean glAvailable) {
+        return new CaptureProbeContext(glAvailable, false, sessionId, glAvailable ? "" : "testing");
     }
 
     public boolean glContextAvailable() {

@@ -445,29 +445,40 @@ $(function () {
         return m ? m[1].replace(/\.json$/i, '') : ''
       }
 
-      function isMultipartIndexDoc(doc) {
-        return !!(doc && doc.documentFormat === 'Envelope/multipart' && doc.partCount > 0)
-      }
+      // 旧版库只有上传限制 MAX_PART_COUNT。缺库或版本不匹配时仍须能读历史索引。
+      var MAX_READ_PART_COUNT = 32
+      var SD = window.WSRStructureData
+      // 早期 32 片库也会丢掉目录。只有支持归属校验的新库才可接管历史路径。
+      var canReadLegacyParts = SD && SD.MAX_READ_PART_COUNT === MAX_READ_PART_COUNT &&
+        typeof SD.partBelongsToIndex === 'function'
 
       function pad2Part(n) {
         return n < 10 ? '0' + n : String(n)
       }
 
       function partTitlesForIndex(indexDoc, base) {
-        var b = indexDoc.base || base
+        if (typeof base !== 'string' || !/\S/.test(base) || /[|#\r\n]/.test(base)) return []
+        if (canReadLegacyParts && typeof SD.partTitlesFromIndex === 'function') {
+          return SD.partTitlesFromIndex(indexDoc, base) || []
+        }
         var n = indexDoc.partCount
+        if (typeof n !== 'number' || !isFinite(n) || Math.floor(n) !== n || n <= 0 || n > MAX_READ_PART_COUNT) {
+          return []
+        }
         var out = []
         var i
         for (i = 1; i <= n; i++) {
-          out.push('Data:Structures/' + b + '_' + pad2Part(i) + '.json')
+          out.push('Data:Structures/' + base + '_' + pad2Part(i) + '.json')
         }
         return out
       }
 
       function mergeMultipartDocs(indexDoc, partDocs) {
-        var SD = window.WSRStructureData
-        if (SD && SD.mergeMultipartIndex) {
+        if (canReadLegacyParts && typeof SD.mergeMultipartIndex === 'function') {
           return SD.mergeMultipartIndex(indexDoc, partDocs)
+        }
+        function key(base) {
+          return base.replace(/[ _]+/g, ' ').trim()
         }
         var sorted = partDocs.slice().sort(function (a, b) {
           return a.part - b.part
@@ -481,7 +492,16 @@ $(function () {
           if (sorted[i].part !== i + 1) {
             throw new Error('缺少分片 part ' + (i + 1))
           }
-          payload += sorted[i].payload || ''
+          var part = sorted[i]
+          if ((part.documentFormat !== undefined && part.documentFormat !== 'Envelope/part') ||
+              (part.partCount !== undefined && part.partCount !== indexDoc.partCount) ||
+              (part.base !== undefined && (typeof part.base !== 'string' || key(part.base) !== key(indexDoc.base)))) {
+            throw new Error('分片 ' + (i + 1) + ' 与索引不符')
+          }
+          if (typeof sorted[i].payload !== 'string' || !sorted[i].payload.length) {
+            throw new Error('分片 ' + (i + 1) + ' 缺少正文')
+          }
+          payload += sorted[i].payload
         }
         return {
           documentFormat: 'Envelope',
@@ -499,6 +519,10 @@ $(function () {
         var partUrl = mw.util.getUrl(titles[index], { action: 'raw' })
         $.getJSON(partUrl)
           .done(function (partDoc) {
+            if (!partDoc || partDoc.part !== index + 1) {
+              onFail()
+              return
+            }
             acc.push(partDoc)
             fetchPartDocsSequential(titles, index + 1, acc, onDone, onFail)
           })
@@ -506,16 +530,22 @@ $(function () {
       }
 
       function loadJsonInto(el, dataTitle) {
+        function showError(reason) {
+          el.setAttribute('role', 'alert')
+          el.textContent = '结构数据加载失败。' + reason
+        }
         var jsonUrl = mw.util.getUrl(dataTitle, { action: 'raw' })
         $.getJSON(jsonUrl)
           .done(function (indexDoc) {
-            if (!isMultipartIndexDoc(indexDoc)) {
+            if (!indexDoc || indexDoc.documentFormat !== 'Envelope/multipart') {
               mountIntoElement(el, indexDoc)
               return
             }
             var base = indexDoc.base || baseFromDataTitle(dataTitle)
+            if (!indexDoc.base) indexDoc.base = base
             var partTitles = partTitlesForIndex(indexDoc, base)
             if (!partTitles.length) {
+              showError('分片索引无效，请检查路径，分片数量必须是 1 到 ' + MAX_READ_PART_COUNT + ' 之间的整数。')
               return
             }
             fetchPartDocsSequential(
@@ -526,17 +556,17 @@ $(function () {
                 try {
                   var merged = mergeMultipartDocs(indexDoc, partDocs)
                   mountIntoElement(el, merged)
-                } catch (_mergeErr) {
-                  /* 合并失败：不挂载，避免向 Embed 传入无效文档 */
+                } catch (mergeErr) {
+                  showError('分片合并失败。' + mergeErr.message)
                 }
               },
               function () {
-                /* 分片请求失败：不挂载 */
+                showError('无法读取分片，请检查分片页是否完整。')
               }
             )
           })
           .fail(function () {
-            /* 结构数据请求失败：不挂载 */
+            showError('无法读取结构数据页。')
           })
       }
 

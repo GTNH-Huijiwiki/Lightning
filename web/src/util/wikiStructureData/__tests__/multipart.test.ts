@@ -56,6 +56,9 @@ describe('wikiStructureData', () => {
 
   it('isMultipartIndex', () => {
     expect(isMultipartIndex({ documentFormat: 'Envelope/multipart', partCount: 1 })).toBe(true)
+    expect(isMultipartIndex({ documentFormat: 'Envelope/multipart', partCount: 2.5 })).toBe(false)
+    expect(isMultipartIndex({ documentFormat: 'Envelope/multipart', partCount: 0 })).toBe(false)
+    expect(isMultipartIndex({ documentFormat: 'Envelope/multipart', partCount: -1 })).toBe(false)
     expect(isMultipartIndex({ documentFormat: 'Envelope' })).toBe(false)
   })
 

@@ -5,6 +5,7 @@ import com.lightning.mod.item.SdeItems;
 import com.lightning.mod.proxy.IProxy;
 import com.lightning.mod.server.SdeServerRecordTickHandler;
 import com.lightning.mod.server.command.CommandSde;
+import com.lightning.mod.server.web.SdeWebServer;
 
 import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.Mod;
@@ -12,6 +13,7 @@ import cpw.mods.fml.common.SidedProxy;
 import cpw.mods.fml.common.event.FMLInitializationEvent;
 import cpw.mods.fml.common.event.FMLPreInitializationEvent;
 import cpw.mods.fml.common.event.FMLServerStartingEvent;
+import cpw.mods.fml.common.event.FMLServerStoppingEvent;
 
 @Mod(modid = LightningMod.MODID, version = LightningMod.VERSION)
 public class LightningMod {
@@ -53,5 +55,10 @@ public class LightningMod {
             sdeServerRecordTickHandlerRegistered = true;
         }
         event.registerServerCommand(new CommandSde());
+    }
+
+    @Mod.EventHandler
+    public void onServerStopping(FMLServerStoppingEvent event) {
+        SdeWebServer.stopServer();
     }
 }

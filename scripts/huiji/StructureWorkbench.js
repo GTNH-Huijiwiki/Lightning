@@ -112,9 +112,12 @@
       shell.setAttribute('data-wsw-bundle-loaded', '1')
     }
     script.onerror = function () {
-      var shellBox = shell.querySelector('.wsw-shell')
-      if (shellBox) {
-        shellBox.innerHTML = '<pre class="wsw-error">Failed to load workbench bundle.</pre>'
+      var target =
+        shell.classList && shell.classList.contains('wsw-shell')
+          ? shell
+          : shell.querySelector('.wsw-shell') || shell
+      if (target) {
+        target.innerHTML = '<pre class="wsw-error">Failed to load workbench bundle.</pre>'
       }
     }
     document.head.appendChild(script)

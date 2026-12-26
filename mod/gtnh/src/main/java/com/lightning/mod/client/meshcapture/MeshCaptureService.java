@@ -133,29 +133,16 @@ public final class MeshCaptureService {
      *
      * @param writeRaw {@code true} 时写出明文 Raw（含 {@code documentFormat: Raw}）；默认 {@code false} 为 Compact 信封。
      */
-    public static void enrichAndWriteClientExport(String fileName, byte[] utf8Json, boolean writeRaw) throws Exception {
+    public static File enrichAndWriteClientExport(String fileName, byte[] utf8Json, boolean writeRaw) throws Exception {
+        String safeFileName = com.lightning.mod.core.session.ExportSceneWriter.requireSafeExportJsonFileName(fileName);
         JsonParser parser = new JsonParser();
         JsonObject root = parser.parse(new String(utf8Json, StandardCharsets.UTF_8))
             .getAsJsonObject();
         finalizeStructureJson(root);
+        // 先在内存中完成终态序列化与 Envelope 体积上限校验，再原子落盘，避免编码失败截断已有文件。
         File dir = new File(Minecraft.getMinecraft().mcDataDir, "structure_exports");
-        if (!dir.exists() && !dir.mkdirs()) {
-            throw new IllegalStateException("Cannot mkdir: " + dir.getAbsolutePath());
-        }
-        File out = new File(dir, fileName);
-        try (java.io.OutputStreamWriter w = new java.io.OutputStreamWriter(
-            new java.io.FileOutputStream(out),
-            StandardCharsets.UTF_8)) {
-            if (writeRaw) {
-                root.addProperty("documentFormat", "Plain");
-                com.google.gson.Gson gson = new com.google.gson.GsonBuilder().setPrettyPrinting()
-                    .create();
-                w.write(gson.toJson(root));
-            } else {
-                JsonObject envelope = SceneEnvelopeBuilder.toEnvelope(root);
-                w.write(new com.google.gson.Gson().toJson(envelope));
-            }
-        }
+        return com.lightning.mod.core.session.ExportSceneWriter
+            .writeBakedExportFile(dir, safeFileName, root, writeRaw, SceneEnvelopeBuilder.MAX_ENVELOPE_BODY_BYTES);
     }
 
     /**

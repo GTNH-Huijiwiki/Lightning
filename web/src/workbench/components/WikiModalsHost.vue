@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { Context } from '@/runtime/context'
+import { WIKI_PREVIEW_STALE } from '@/runtime/wikiUi'
 import { WIKI_DEFAULT_EDIT_SUMMARY } from '@/wiki/wikiEditSummary'
 import WikiStructurePickerModal from './WikiStructurePickerModal.vue'
 
@@ -10,7 +11,9 @@ const wikiUi = props.ctx.wm.chrome.wikiUi!
 
 const modal = computed(() => wikiUi.modal.value)
 const saveConfirm = computed(() => wikiUi.saveConfirm.value)
+const savePreview = computed(() => wikiUi.savePreview.value)
 const summaryDraft = ref('')
+const saveError = ref('')
 
 /**
  * 弹窗作用域 id（**显式**）。
@@ -54,7 +57,7 @@ watch(modal, m => {
 function closeModal() {
   wikiUi.modal.value = null
   wikiUi.saveConfirm.value = null
-  wikiUi.savePreviewMessage.value = null
+  wikiUi.savePreview.value = null
 }
 
 function currentScopeId(): string | null {
@@ -118,36 +121,78 @@ async function onPick(title: string) {
   })
 }
 
+async function reloadWiki() {
+  const binding = props.ctx.getDocumentBinding().value
+  try {
+    // 丢弃未保存修改仍由正式的文档装载流程确认。
+    await props.ctx.getOperators().exec('OPERATOR_WIKI_RELOAD')
+  } catch (err) {
+    if (props.ctx.getDocumentBinding().value !== binding || modal.value !== null) return
+    saveError.value = '重新载入失败。' + (err instanceof Error ? err.message : String(err))
+    wikiUi.modal.value = 'save-error'
+  }
+}
+
+async function reloadAfterConflict() {
+  const state = modal.value === 'save-confirm' ? saveConfirm.value
+    : modal.value === 'save-preview' ? savePreview.value : null
+  if (state?.errorCode !== 'wiki-editconflict') return
+  if (!state.isCurrent()) {
+    state.error = WIKI_PREVIEW_STALE
+    state.errorCode = undefined
+    return
+  }
+  closeModal()
+  await reloadWiki()
+}
+
 async function confirmSave() {
+  const state = saveConfirm.value
+  if (!state?.planMode || state.error || modal.value !== 'save-confirm') return
+  if (!state.isCurrent()) {
+    state.error = WIKI_PREVIEW_STALE
+    return
+  }
   const ref = props.ctx.getDocumentBinding()
   ref.value = { ...ref.value, pendingSaveSummary: summaryDraft.value }
+  const binding = ref.value
   closeModal()
   try {
     await props.ctx.getOperators().exec('OPERATOR_DOCUMENT_SAVE', {
       summary: summaryDraft.value,
     })
-    props.ctx.log.info('Wiki 保存', '完成')
   } catch (err) {
-    const e = err as Error & { code?: string }
-    if (e.code === 'wiki-editconflict' || wikiUi.conflictMessage.value) {
-      const ok = window.confirm(
-        `${wikiUi.conflictMessage.value ?? e.message}\n\n是否重新载入最新版本？`,
-      )
-      if (ok) {
-        await props.ctx.getOperators().exec('OPERATOR_WIKI_RELOAD')
+    const message = err instanceof Error ? err.message : String(err)
+    props.ctx.log.error('Wiki 保存', message)
+    if (ref.value !== binding || modal.value !== null) return
+    if ((err as { code?: string })?.code === 'wiki-editconflict') {
+      if (window.confirm(`${message}\n\n是否重新载入最新版本？`)) {
+        await reloadWiki()
       }
+      return
     }
+    saveError.value = message
+    wikiUi.modal.value = 'save-error'
   }
 }
 
 async function runSaveAs() {
   const name = saveAsName.value.trim()
   if (!name) return
+  const binding = props.ctx.getDocumentBinding().value
   closeModal()
-  await props.ctx.getOperators().exec('OPERATOR_WIKI_SAVE_AS', {
-    baseName: name,
-    summary: summaryDraft.value || WIKI_DEFAULT_EDIT_SUMMARY,
-  })
+  try {
+    await props.ctx.getOperators().exec('OPERATOR_WIKI_SAVE_AS', {
+      baseName: name,
+      summary: summaryDraft.value || WIKI_DEFAULT_EDIT_SUMMARY,
+    })
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    props.ctx.log.error('Wiki 另存为', message)
+    if (props.ctx.getDocumentBinding().value !== binding || modal.value !== null) return
+    saveError.value = message
+    wikiUi.modal.value = 'save-error'
+  }
 }
 
 const saveAsName = ref('')
@@ -172,24 +217,33 @@ const saveAsName = ref('')
   >
     <div class="wiki-modal" role="dialog">
       <h3 class="wiki-modal__title">保存到 Wiki</h3>
-      <p class="wiki-modal__hint">
-        {{
-          saveConfirm.planMode === 'single'
-            ? '将写入 1 页'
-            : `将写入索引 + ${saveConfirm.planPartCount} 个分片`
-        }}
+      <p v-if="saveConfirm.error" role="alert">{{ saveConfirm.error }}</p>
+      <p v-else-if="!saveConfirm.planMode" role="status">正在预检保存内容…</p>
+      <p v-else-if="saveConfirm.planMode === 'single'" class="wiki-modal__hint">将写入 1 页</p>
+      <p v-else class="wiki-modal__hint">
+        将写入索引和 {{ saveConfirm.planPartCount }} 个分片。若已有同名分片，请换名另存。
       </p>
       <label class="wiki-modal__label">编辑摘要</label>
       <textarea v-model="summaryDraft" class="wiki-modal__textarea" rows="3" maxlength="500" />
       <div class="wiki-modal__actions">
         <button type="button" @click="closeModal">取消</button>
-        <button type="button" class="wiki-modal__primary" @click="confirmSave">确认保存</button>
+        <button
+          v-if="saveConfirm.errorCode === 'wiki-editconflict'"
+          type="button"
+          @click="reloadAfterConflict"
+        >重新载入最新版本</button>
+        <button
+          type="button"
+          class="wiki-modal__primary"
+          :disabled="!saveConfirm.planMode || !!saveConfirm.error"
+          @click="confirmSave"
+        >确认保存</button>
       </div>
     </div>
   </div>
 
   <div
-    v-if="modal === 'save-preview'"
+    v-if="modal === 'save-preview' || modal === 'save-error'"
     ref="modalRootEl"
     class="wiki-modal-backdrop"
     @mousedown.self="closeModal"
@@ -197,10 +251,17 @@ const saveAsName = ref('')
     @keydown.esc="closeModal"
   >
     <div class="wiki-modal" role="dialog">
-      <h3 class="wiki-modal__title">分片预检</h3>
-      <p>{{ wikiUi.savePreviewMessage }}</p>
+      <h3 class="wiki-modal__title">{{ modal === 'save-error' ? 'Wiki 保存失败' : '分片预检' }}</h3>
+      <p v-if="modal === 'save-error'" role="alert">{{ saveError }}</p>
+      <p v-else-if="savePreview?.error" role="alert">{{ savePreview.error }}</p>
+      <p v-else>{{ savePreview?.message }}</p>
       <div class="wiki-modal__actions">
         <button type="button" @click="closeModal">关闭</button>
+        <button
+          v-if="modal === 'save-preview' && savePreview?.errorCode === 'wiki-editconflict'"
+          type="button"
+          @click="reloadAfterConflict"
+        >重新载入最新版本</button>
       </div>
     </div>
   </div>
@@ -215,6 +276,7 @@ const saveAsName = ref('')
   >
     <div class="wiki-modal" role="dialog">
       <h3 class="wiki-modal__title">另存为新结构</h3>
+      <p class="wiki-modal__hint">请使用新名称。已存在的结构或上次上传留下的同名分片都不会被覆盖。</p>
       <input v-model="saveAsName" class="wiki-modal__input" placeholder="结构名称" />
       <textarea v-model="summaryDraft" class="wiki-modal__textarea" rows="2" placeholder="编辑摘要（可选）" />
       <div class="wiki-modal__actions">
@@ -239,6 +301,7 @@ const saveAsName = ref('')
 }
 .wiki-modal {
   width: min(400px, 92vw);
+  overflow-wrap: anywhere;
   background: var(--wb-panel-bg, #1e1e1e);
   color: var(--wb-text, #eee);
   border-radius: 8px;

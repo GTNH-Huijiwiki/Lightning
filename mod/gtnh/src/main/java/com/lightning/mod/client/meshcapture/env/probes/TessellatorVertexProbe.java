@@ -68,23 +68,24 @@ public final class TessellatorVertexProbe implements CaptureEnvironmentProbe {
         try {
             RenderBlocks rb = new RenderBlocks(new SingleBlockAccess(probeBlock));
             rb.renderAllFaces = true;
-            MeshCaptureRenderPreparation.beforeBlockRender(rb);
-            Tessellator tess = Tessellator.instance;
-            boolean drawing = false;
-            try {
-                tess.startDrawingQuads();
-                drawing = true;
-            } catch (Throwable ignored) {
-                // 已处于绘制态：不争夺 Tessellator，本探针只数顶点
-            }
-            try {
-                rb.renderBlockByRenderType(probeBlock, 0, 0, 0);
-            } finally {
-                if (drawing) {
-                    try {
-                        tess.draw();
-                    } catch (Throwable ignored) {
-                        // 丢弃窗口里的绘制失败不影响事实判定
+            try (MeshCaptureRenderPreparation.Scope ignored = MeshCaptureRenderPreparation.enterBlockRender(rb)) {
+                Tessellator tess = Tessellator.instance;
+                boolean drawing = false;
+                try {
+                    tess.startDrawingQuads();
+                    drawing = true;
+                } catch (Throwable ignoredDraw) {
+                    // 已处于绘制态：不争夺 Tessellator，本探针只数顶点
+                }
+                try {
+                    rb.renderBlockByRenderType(probeBlock, 0, 0, 0);
+                } finally {
+                    if (drawing) {
+                        try {
+                            tess.draw();
+                        } catch (Throwable ignoredEnd) {
+                            // 丢弃窗口里的绘制失败不影响事实判定
+                        }
                     }
                 }
             }

@@ -142,9 +142,15 @@ val syncWeb by tasks.registering {
 
     doLast {
         // 依赖安装统一归 pnpm（web/pnpm-lock.yaml 是唯一锁）；下面只执行 script。
-        // npm run 不读 npm 锁也不安装，故保留 npm.cmd 调用（装依赖请先 pnpm install --frozen-lockfile）。
+        // npm run 不读 npm 锁也不安装（装依赖请先 pnpm install --frozen-lockfile），按平台选择 npm / npm.cmd。
         // 1. Build web
-        val pb = ProcessBuilder("npm.cmd", "run", "build:workbench")
+        val npmExecutable =
+            if (System.getProperty("os.name", "").lowercase().contains("win")) {
+                "npm.cmd"
+            } else {
+                "npm"
+            }
+        val pb = ProcessBuilder(npmExecutable, "run", "build:workbench")
             .directory(webDir)
             .inheritIO()
             .start()

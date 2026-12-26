@@ -76,7 +76,10 @@ jobs:
         run: |
           corepack enable
           pnpm install --frozen-lockfile
+          pnpm run typecheck
           pnpm run build:all
+          pnpm run build:wiki-workbench
+          pnpm run test:arch
           pnpm test
 
       - uses: actions/setup-java@v5
@@ -92,7 +95,7 @@ jobs:
 
       - name: 构建并测试模组
         working-directory: mod/gtnh
-        run: ./gradlew.bat assemble test "-PmodVersion=$VERSION" --no-configuration-cache --stacktrace
+        run: ./gradlew.bat assemble test gsonCompatCheck ic2RuntimePinCheck "-PmodVersion=$VERSION" --no-configuration-cache --stacktrace
 
       - name: 整理发布文件
         working-directory: web

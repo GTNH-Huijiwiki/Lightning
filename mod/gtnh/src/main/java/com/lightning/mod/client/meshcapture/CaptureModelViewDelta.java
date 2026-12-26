@@ -17,23 +17,43 @@ import org.lwjgl.util.vector.Vector4f;
  * 只是改为录窗生命周期接入。抽成共享类避免两个 Mixin 各抄一份矩阵数学。
  * <p>
  * 纯观察论证：只读 GL_MODELVIEW（{@code glGetFloat} 是只读查询），不写任何 GL 状态；
- * 矩阵数学在栈/静态缓冲上进行，不影响被渲染内容。
- * <p>
- * 线程假设：与 {@code MixinTessellatorCapture} 既有实现相同——渲染线程串行使用静态缓冲；
- * Angelica 工作线程并发录制时的隔离在 1.1 编排层处理（本类不改变既有假设）。
+ * 矩阵数学在每线程独立的 {@link ThreadLocal} 缓冲上进行，避免并发覆盖且不污染被渲染内容。
  */
 public final class CaptureModelViewDelta {
 
-    private static final FloatBuffer MAT = BufferUtils.createFloatBuffer(16);
-    private static final FloatBuffer TMP16 = BufferUtils.createFloatBuffer(16);
-    private static final Matrix4f M_NOW = new Matrix4f();
-    private static final Matrix4f M_INV_BASE = new Matrix4f();
-    private static final Matrix4f M_DELTA = new Matrix4f();
-    private static final Matrix4f M_INVERT_SRC = new Matrix4f();
-    private static final Matrix4f M_INVERT_DST = new Matrix4f();
-    private static final Vector4f VH = new Vector4f();
+    private static final class Scratch {
+
+        final FloatBuffer mat = BufferUtils.createFloatBuffer(16);
+        final FloatBuffer tmp16 = BufferUtils.createFloatBuffer(16);
+        final float[] invArr = new float[16];
+        final double[] xyz = new double[3];
+        final Matrix4f mNow = new Matrix4f();
+        final Matrix4f mInvBase = new Matrix4f();
+        final Matrix4f mDelta = new Matrix4f();
+        final Matrix4f mInvertSrc = new Matrix4f();
+        final Matrix4f mInvertDst = new Matrix4f();
+        final Vector4f vh = new Vector4f();
+    }
+
+    private static final ThreadLocal<Scratch> SCRATCH = new ThreadLocal<Scratch>() {
+
+        @Override
+        protected Scratch initialValue() {
+            return new Scratch();
+        }
+    };
 
     private CaptureModelViewDelta() {}
+
+    /** 当前线程复用的 3 元坐标临时数组（避免顶点热路径每顶点分配对象）。 */
+    public static double[] scratchXyz() {
+        return SCRATCH.get().xyz;
+    }
+
+    /** 当前线程复用的 16 元逆矩阵临时数组（供 TESR 录窗快照复用）。 */
+    public static float[] scratchInv16() {
+        return SCRATCH.get().invArr;
+    }
 
     /**
      * 快照当前 GL_MODELVIEW 并求逆，输出列主序 16 项（供录窗开启时作为基线 {@code inv(M0)}）。
@@ -45,17 +65,18 @@ public final class CaptureModelViewDelta {
             return false;
         }
         try {
-            MAT.clear();
-            GL11.glGetFloat(GL11.GL_MODELVIEW_MATRIX, MAT);
-            MAT.rewind();
-            M_INVERT_SRC.load(MAT);
-            if (Matrix4f.invert(M_INVERT_SRC, M_INVERT_DST) == null) {
+            Scratch s = SCRATCH.get();
+            s.mat.clear();
+            GL11.glGetFloat(GL11.GL_MODELVIEW_MATRIX, s.mat);
+            s.mat.rewind();
+            s.mInvertSrc.load(s.mat);
+            if (Matrix4f.invert(s.mInvertSrc, s.mInvertDst) == null) {
                 return false;
             }
-            TMP16.clear();
-            M_INVERT_DST.store(TMP16);
-            TMP16.flip();
-            TMP16.get(outColumnMajor16);
+            s.tmp16.clear();
+            s.mInvertDst.store(s.tmp16);
+            s.tmp16.flip();
+            s.tmp16.get(outColumnMajor16);
             return true;
         } catch (Throwable t) {
             return false;
@@ -68,19 +89,44 @@ public final class CaptureModelViewDelta {
      * 与 {@code MixinTessellatorCapture} 既有动态扩展路径同一份数学（Matrix4f 列主序 load/mul/transform）。
      */
     public static void transformByBaselineDelta(float[] invBaselineColumnMajor16, double[] xyzInOut) {
-        TMP16.clear();
-        TMP16.put(invBaselineColumnMajor16);
-        TMP16.flip();
-        M_INV_BASE.load(TMP16);
-        MAT.clear();
-        GL11.glGetFloat(GL11.GL_MODELVIEW_MATRIX, MAT);
-        MAT.rewind();
-        M_NOW.load(MAT);
-        Matrix4f.mul(M_INV_BASE, M_NOW, M_DELTA);
-        VH.set((float) xyzInOut[0], (float) xyzInOut[1], (float) xyzInOut[2], 1.0F);
-        Matrix4f.transform(M_DELTA, VH, VH);
-        xyzInOut[0] = VH.x;
-        xyzInOut[1] = VH.y;
-        xyzInOut[2] = VH.z;
+        Scratch s = SCRATCH.get();
+        s.tmp16.clear();
+        s.tmp16.put(invBaselineColumnMajor16);
+        s.tmp16.flip();
+        s.mInvBase.load(s.tmp16);
+        s.mat.clear();
+        GL11.glGetFloat(GL11.GL_MODELVIEW_MATRIX, s.mat);
+        s.mat.rewind();
+        s.mNow.load(s.mat);
+        Matrix4f.mul(s.mInvBase, s.mNow, s.mDelta);
+        s.vh.set((float) xyzInOut[0], (float) xyzInOut[1], (float) xyzInOut[2], 1.0F);
+        Matrix4f.transform(s.mDelta, s.vh, s.vh);
+        xyzInOut[0] = s.vh.x;
+        xyzInOut[1] = s.vh.y;
+        xyzInOut[2] = s.vh.z;
+    }
+
+    /**
+     * 按当前活动基线对 {@code xyzInOut} 做相对 MODELVIEW 变换；若无基线且 {@code allowLinearFallback} 为真，
+     * 则兜底应用当前 MODELVIEW 的左上 3×3 线性部分。
+     */
+    public static void transformByActiveModelView(double[] xyzInOut, boolean allowLinearFallback) {
+        Scratch s = SCRATCH.get();
+        if (TessellatorCaptureState.hasActiveModelViewBaseline()) {
+            TessellatorCaptureState.copyActiveModelViewBaselineInverse(s.invArr);
+            transformByBaselineDelta(s.invArr, xyzInOut);
+            return;
+        }
+        if (!allowLinearFallback) {
+            return;
+        }
+        s.mat.clear();
+        GL11.glGetFloat(GL11.GL_MODELVIEW_MATRIX, s.mat);
+        double preX = xyzInOut[0];
+        double preY = xyzInOut[1];
+        double preZ = xyzInOut[2];
+        xyzInOut[0] = s.mat.get(0) * preX + s.mat.get(4) * preY + s.mat.get(8) * preZ;
+        xyzInOut[1] = s.mat.get(1) * preX + s.mat.get(5) * preY + s.mat.get(9) * preZ;
+        xyzInOut[2] = s.mat.get(2) * preX + s.mat.get(6) * preY + s.mat.get(10) * preZ;
     }
 }

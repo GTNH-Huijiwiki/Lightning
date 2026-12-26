@@ -8,7 +8,8 @@ import {
   documentLoadPipeline,
 } from '@/workbench/document/pipeline'
 import type { DocumentSourceId } from '@/workbench/document/types'
-import { wikiRemoteDirtyOf } from '@/wiki/wikiRemoteDirty'
+import { hasWikiRemoteChanges, wikiRemoteDirtyOf } from '@/wiki/wikiRemoteDirty'
+import { setWikiPreviewError, WIKI_PREVIEW_STALE } from '@/runtime/wikiUi'
 import { wikiDataPageSource } from '@/workbench/document/sources/wikiDataPageSource'
 import { isEditConflictError } from '@/wiki/mwApiAdapter'
 export const DocumentLoadOperator: OperatorType = {
@@ -27,7 +28,13 @@ export const DocumentLoadOperator: OperatorType = {
     if (!source?.poll(ctx)) {
       throw new Error(`数据源不可用: ${sourceId}`)
     }
+    const binding = ctx.getDocumentBinding().value
     if (!(await confirmDiscardDirtyIfNeeded(ctx))) return
+    if (props.reload && ctx.getDocumentBinding().value !== binding) return
+    // 用户只确认丢弃当时的修改，不能让慢响应覆盖等待期间的新文档或编辑。
+    const plain = props.reload ? ctx.plainForSave().plain : null
+    const isCurrent = props.reload ? () => ctx.getDocumentBinding().value === binding &&
+      !hasWikiRemoteChanges(plain, ctx.plainForSave().plain) : undefined
     clearEditingState(ctx)
     const loadResult = await source.load(ctx, props)
     await documentLoadPipeline(
@@ -35,6 +42,7 @@ export const DocumentLoadOperator: OperatorType = {
       ctx.getDocumentBinding(),
       sourceId,
       loadResult,
+      isCurrent,
     )
   },
 }
@@ -61,16 +69,32 @@ export const DocumentSaveOperator: OperatorType = {
     }
     const source = wikiDataPageSource
     if (props.dryRun) {
-      const result = await source.save(ctx, { dryRun: true })
-      const plan = result.plan!
-      const msg =
-        plan.mode === 'single'
-          ? '将写入 1 页（单文件）'
-          : `将写入 ${plan.pages.length} 页（索引 + ${plan.partCount} 分片）`
       const ui = ctx.wm.chrome.wikiUi
-      if (ui) {
-        ui.savePreviewMessage.value = msg
+      const plain = ctx.plainForSave().plain
+      // 只接收本轮预检的结果。后发预检、已关闭的弹窗和换页都不能被旧请求接管。
+      const isCurrent = () => ctx.getDocumentBinding().value === binding &&
+        !hasWikiRemoteChanges(plain, ctx.plainForSave().plain)
+      if (ui && ui.modal.value === null) ui.savePreview.value = { isCurrent }
+      const state = ui?.modal.value === null ? ui.savePreview.value : null
+      const showPreview = (msg: string, error?: unknown) => {
+        if (!ui || !state || ui.savePreview.value !== state) return
+        if (ui.modal.value !== null || ctx.getDocumentBinding().value !== binding) {
+          ui.savePreview.value = null
+          return
+        }
+        if (error != null) setWikiPreviewError(state, error)
+        else state.message = isCurrent() ? msg : WIKI_PREVIEW_STALE
         ui.modal.value = 'save-preview'
+      }
+      try {
+        const result = await source.save(ctx, { dryRun: true })
+        const plan = result.plan!
+        showPreview(plan.mode === 'single'
+          ? '将写入 1 页（单文件）'
+          : `将写入 ${plan.pages.length} 页（索引 + ${plan.partCount} 分片）。若已有同名分片，请换名另存。`)
+      } catch (err) {
+        showPreview('', err)
+        throw err
       }
       return
     }
@@ -117,6 +141,7 @@ export const WikiReloadOperator: OperatorType = {
     await ctx.getOperators().exec('OPERATOR_DOCUMENT_LOAD', {
       sourceId: 'wiki-data',
       title: locator,
+      reload: true,
     })
   },
 }

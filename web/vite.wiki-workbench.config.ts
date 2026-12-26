@@ -6,6 +6,33 @@ import vue from '@vitejs/plugin-vue'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
+/**
+ * 标准 bundled 目录保留相对路径，供静态宿主和产物校验使用。
+ * 另为灰机 action=raw 页面输出同名的独立 JS/CSS，字体及许可嵌在 CSS 内。
+ */
+function writeWikiPages(bundlePath: string): void {
+  const bundled = path.dirname(bundlePath)
+  const pages = path.resolve(bundled, '../site')
+  const cssName = 'StructureWorkbench.css'
+  const css = fs.readFileSync(path.join(bundled, cssName), 'utf8')
+  const standalone = css.replace(
+    /url\(\s*['"]?\.\/([\w.-]+\.woff2)['"]?\s*\)/g,
+    (_, filename: string) => {
+      const bytes = fs.readFileSync(path.join(bundled, filename))
+      return 'url(data:font/woff2;base64,' + bytes.toString('base64') + ')'
+    },
+  )
+  if (/url\([^)]*\.woff2/i.test(standalone)) throw new Error('Wiki 样式仍有未内联的字体路径')
+  const license = fs.readFileSync(path.resolve(__dirname, 'src/assets/fonts/OFL.txt'), 'utf8')
+  fs.mkdirSync(pages, { recursive: true })
+  fs.writeFileSync(path.join(pages, cssName), standalone + '\n/*!\n' + license.trim() + '\n*/\n')
+  // esbuild 会把 join 的分隔符折叠成字面 U+0001，灰机保存后可能改成 U+FFFD。
+  // 只转义完整的字符串常量，遇到未知控制字符立即阻止生成站点脚本。
+  const js = fs.readFileSync(bundlePath, 'utf8').replaceAll('"\x01"', '"\\x01"')
+  if (/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(js)) throw new Error('Wiki 脚本仍有未转义的控制字符')
+  fs.writeFileSync(path.join(pages, path.basename(bundlePath)), js)
+}
+
 function renameIndexHtml(): Plugin {
   return {
     name: 'rename-wiki-index-html',
@@ -65,6 +92,7 @@ function fixJszipSignaturesForWiki(): Plugin {
         if (content.length !== before) count++
       }
       fs.writeFileSync(bundlePath, content, 'latin1')
+      writeWikiPages(bundlePath)
       console.log('  [fix-jszip-signatures] patched', count, 'JSZip signature(s) for Wiki compat')
     },
   }

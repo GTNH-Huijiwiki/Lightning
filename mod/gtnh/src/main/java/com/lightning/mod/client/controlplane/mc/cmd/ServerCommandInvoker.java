@@ -17,7 +17,6 @@ import cpw.mods.fml.common.FMLCommonHandler;
 import cpw.mods.fml.common.eventhandler.SubscribeEvent;
 import cpw.mods.fml.common.gameevent.TickEvent;
 import cpw.mods.fml.relauncher.Side;
-import cpw.mods.fml.relauncher.SideOnly;
 
 /**
  * 「在<b>服务端线程</b>上执行一条游戏内命令，并把真实回报取回来」的唯一实现。
@@ -93,7 +92,6 @@ import cpw.mods.fml.relauncher.SideOnly;
  * 也是双侧事件（{@code TickEvent} 在 {@code cpw.mods.fml.common.gameevent}，双环境可用）。
  * 因此本类不需要 {@code @SideOnly} 标注，也不会有 {@code NoSuchMethodError} 风险。
  */
-@SideOnly(Side.CLIENT)
 public final class ServerCommandInvoker {
 
     /** 执行结果状态（稳定字符串，回报与事件流水都用它）。 */

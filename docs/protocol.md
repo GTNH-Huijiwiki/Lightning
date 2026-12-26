@@ -46,6 +46,12 @@ Envelope 是场景文档的可选包装，本身仍是 JSON：
 
 不支持的 `payloadEncoding`、缺失或非对象的 `meta`、空 `payload`、非法 base64、无效 gzip 或非对象 JSON 都会显式报错，不静默降级为 Plain。
 
+**正文上限**为 **128 MiB（134,217,728 字节）**，按未压缩的 UTF-8 JSON 正文计算。Web 的 `encodeEnvelope`、`buildEnvelopePackage` 和 Mod 的 `SceneEnvelopeBuilder` 在写入前检查正文大小。Web 读取未压缩正文时直接检查字节数，读取 gzip 时在流式解压过程中一旦超限就中止。`maxDecompressedBytes` 只能收紧 Web 读写的正文上限。正文恰好达到上限时仍可读写。
+
+**Web 的载荷上限**独立为 **128 MiB**，写入时在 base64 编码前检查，读取时在解码前预检字符串长度，再核对解码后的字节数。gzip 头尾只计入载荷大小。例如 `{"x":1}` 占 7 字节，即使 gzip 载荷有 27 字节，正文限额为 7 字节时仍可往返。
+
+超限时请改用 Plain JSON（游戏内 `/sde export raw` 或工作台「导出 Plain JSON」），或将结构拆分为多个较小场景。
+
 gzip 头包含 MTIME，不同实现或时刻可能产生不同字节；Envelope 的相等判据是解包后语义子树的 canonical 摘要，不是文件逐字节比较。
 
 Mod 侧的生成入口是 `SceneEnvelopeBuilder`；Web 侧的读取入口是 `decodeEnvelope` / `readEnvelopeLayers`。

@@ -1,5 +1,6 @@
 package com.lightning.mod.client.controlplane.core;
 
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -416,7 +417,7 @@ public final class CaseValidator {
                 .isEmpty()) {
                 fields.add(ctx + ".path", "必填");
             } else {
-                checkRelPath(path, ctx + ".path", fields);
+                checkRelPath(path, ctx + ".path", fields, true);
                 if (!seen.add(path)) {
                     fields.add(ctx + ".path", "同一次用例内读面产物路径重复: " + path + "（后一步会覆盖前一步）");
                 }
@@ -541,7 +542,7 @@ public final class CaseValidator {
                 .isEmpty()) {
                 fields.add(ctx + ".path", "必填");
             } else {
-                checkRelPath(path, ctx + ".path", fields);
+                checkRelPath(path, ctx + ".path", fields, true);
                 if (!seen.add(path)) {
                     fields.add(ctx + ".path", "同一次用例内编排产物路径重复: " + path + "（后一步会覆盖前一步）");
                 }
@@ -919,7 +920,7 @@ public final class CaseValidator {
                 fields.add(ctx + ".path", "必填");
                 continue;
             }
-            checkRelPath(path, ctx + ".path", fields);
+            checkRelPath(path, ctx + ".path", fields, false);
             if (!seen.add(path)) {
                 fields.add(ctx + ".path", "重复的证据路径: " + path);
             }
@@ -999,7 +1000,7 @@ public final class CaseValidator {
             fields.add(ctx + ".params.path", "必填");
             return;
         }
-        checkRelPath(path, ctx + ".params.path", fields);
+        checkRelPath(path, ctx + ".params.path", fields, false);
     }
 
     /** 正整数参数（图像尺寸类判据用）；缺失或非法均记错。 */
@@ -1054,9 +1055,13 @@ public final class CaseValidator {
         return out;
     }
 
-    private static void checkRelPath(String path, String field, Fields fields) {
+    private static void checkRelPath(String path, String field, Fields fields, boolean stepOutput) {
         try {
-            ArtifactStore.resolveInRun(java.nio.file.Paths.get("."), path);
+            if (stepOutput) {
+                ArtifactStore.resolveOutput(Paths.get("."), path, false);
+            } else {
+                ArtifactStore.resolveInRun(Paths.get("."), path);
+            }
         } catch (CpException e) {
             JsonElement fs = e.context() == null ? null
                 : e.context()

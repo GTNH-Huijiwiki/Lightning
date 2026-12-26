@@ -1,28 +1,41 @@
 package com.lightning.mod.server.web;
 
-import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.BindException;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ThreadFactory;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
+import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
-import com.lightning.mod.core.export.PendingDumpFiles;
+import com.lightning.mod.core.session.ExportSceneWriter;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
@@ -46,9 +59,22 @@ public final class SdeWebServer {
     /** 首选端口被占用时，依次尝试 preferred、preferred+1、… 的次数上限 */
     private static final int MAX_PORT_BIND_ATTEMPTS = 128;
 
+    /** 单次 HTTP 请求体上限（32 MiB），防止恶意/异常大包耗尽堆内存。 */
+    static final int MAX_BODY_BYTES = 32 * 1024 * 1024;
+
+    /** 有界守护线程池大小与等待队列容量：避免单线程阻塞或无界排队耗尽内存。 */
+    private static final int WORKER_THREADS = 4;
+    private static final int WORKER_QUEUE_CAPACITY = 64;
+
+    private static final AtomicInteger WORKER_SEQ = new AtomicInteger(1);
+
     private static SdeWebServer instance;
 
+    /** 仅单测使用：重定向 structure_exports 根目录，不污染真实工作目录。 */
+    private static volatile File exportDirOverride;
+
     private HttpServer httpServer;
+    private ExecutorService executor;
     private String token = "";
     private int port;
 
@@ -66,9 +92,16 @@ public final class SdeWebServer {
     }
 
     public static synchronized void stopServer() {
-        if (instance != null && instance.httpServer != null) {
-            instance.httpServer.stop(0);
-            instance.httpServer = null;
+        if (instance != null) {
+            if (instance.httpServer != null) {
+                instance.httpServer.stop(0);
+                instance.httpServer = null;
+            }
+            if (instance.executor != null) {
+                instance.executor.shutdownNow();
+                instance.executor = null;
+            }
+            instance.port = 0;
         }
     }
 
@@ -84,10 +117,15 @@ public final class SdeWebServer {
         return instance == null ? "" : instance.token;
     }
 
+    static synchronized void setExportDirForTesting(File dir) {
+        exportDirOverride = dir;
+    }
+
     private void doStart(int preferredPort, String authToken) throws IOException {
         stopServer();
         this.token = authToken;
         int base = Math.max(1, Math.min(preferredPort, 65535));
+        InetAddress loopback = InetAddress.getByName("127.0.0.1");
         IOException last = null;
         for (int i = 0; i < MAX_PORT_BIND_ATTEMPTS; i++) {
             long candidate = (long) base + i;
@@ -95,18 +133,44 @@ public final class SdeWebServer {
                 break;
             }
             int tryPort = (int) candidate;
+            ExecutorService exec = null;
+            HttpServer server = null;
             try {
-                HttpServer server = HttpServer.create(new InetSocketAddress(tryPort), 0);
+                // 仅监听本机回环地址 127.0.0.1，避免将本地工作区 REST 接口暴露到局域网/公网。
+                server = HttpServer.create(new InetSocketAddress(loopback, tryPort), 0);
                 server.createContext("/", new RootHandler());
-                server.setExecutor(null);
+                exec = new ThreadPoolExecutor(
+                    WORKER_THREADS,
+                    WORKER_THREADS,
+                    0L,
+                    TimeUnit.MILLISECONDS,
+                    new ArrayBlockingQueue<Runnable>(WORKER_QUEUE_CAPACITY),
+                    new ThreadFactory() {
+
+                        @Override
+                        public Thread newThread(Runnable r) {
+                            Thread t = new Thread(r, "sde-web-" + WORKER_SEQ.getAndIncrement());
+                            t.setDaemon(true);
+                            return t;
+                        }
+                    },
+                    new ThreadPoolExecutor.CallerRunsPolicy());
+                server.setExecutor(exec);
                 server.start();
                 this.httpServer = server;
+                this.executor = exec;
                 this.port = tryPort;
                 if (tryPort != base) {
-                    FMLLog.info("[SDE] Web: 首选端口 %d 不可用，已绑定 %d", base, tryPort);
+                    FMLLog.info("[SDE] Web: 首选端口 %d 不可用，已绑定 127.0.0.1:%d", base, tryPort);
                 }
                 return;
             } catch (IOException e) {
+                if (server != null) {
+                    server.stop(0);
+                }
+                if (exec != null) {
+                    exec.shutdownNow();
+                }
                 last = e;
                 if (isBindFailure(e) && i < MAX_PORT_BIND_ATTEMPTS - 1 && candidate < 65535L) {
                     continue;
@@ -139,13 +203,61 @@ public final class SdeWebServer {
         return false;
     }
 
+    /** 仅允许本机回环来源（127.0.0.1 / localhost / [::1]）的跨域请求。 */
+    static boolean isAllowedCorsOrigin(String origin) {
+        if (origin == null || origin.isEmpty()) {
+            return false;
+        }
+        if (origin.indexOf('\r') >= 0 || origin.indexOf('\n') >= 0) {
+            return false;
+        }
+        try {
+            URI uri = URI.create(origin);
+            String scheme = uri.getScheme();
+            if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
+                return false;
+            }
+            if (uri.getRawUserInfo() != null || uri.getRawQuery() != null || uri.getRawFragment() != null) {
+                return false;
+            }
+            String path = uri.getRawPath();
+            if (path != null && !path.isEmpty()) {
+                return false;
+            }
+            String host = uri.getHost();
+            if (host == null || host.isEmpty()) {
+                return false;
+            }
+            String lower = host.toLowerCase(Locale.ROOT);
+            return "127.0.0.1".equals(lower) || "localhost".equals(lower)
+                || "[::1]".equals(lower)
+                || "::1".equals(lower);
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
     private static void addCors(HttpExchange ex) {
         ex.getResponseHeaders()
-            .add("Access-Control-Allow-Origin", "*");
-        ex.getResponseHeaders()
-            .add("Access-Control-Allow-Methods", "GET, PUT, PATCH, POST, OPTIONS");
-        ex.getResponseHeaders()
-            .add("Access-Control-Allow-Headers", "Authorization, Content-Type");
+            .set("Vary", "Origin");
+        String origin = ex.getRequestHeaders()
+            .getFirst("Origin");
+        if (isAllowedCorsOrigin(origin)) {
+            ex.getResponseHeaders()
+                .set("Access-Control-Allow-Origin", origin);
+            ex.getResponseHeaders()
+                .set("Access-Control-Allow-Methods", "GET, PUT, PATCH, POST, OPTIONS");
+            ex.getResponseHeaders()
+                .set("Access-Control-Allow-Headers", "Authorization, Content-Type");
+        }
+    }
+
+    private static boolean constantTimeEquals(String expected, String provided) {
+        if (expected == null || provided == null) {
+            return false;
+        }
+        return MessageDigest
+            .isEqual(expected.getBytes(StandardCharsets.UTF_8), provided.getBytes(StandardCharsets.UTF_8));
     }
 
     private boolean isAuthorized(HttpExchange ex) {
@@ -153,7 +265,8 @@ public final class SdeWebServer {
         String auth = ex.getRequestHeaders()
             .getFirst("Authorization");
         if (auth != null && auth.startsWith("Bearer ")) {
-            return token.equals(
+            return constantTimeEquals(
+                token,
                 auth.substring(7)
                     .trim());
         }
@@ -164,7 +277,7 @@ public final class SdeWebServer {
                 int i = part.indexOf('=');
                 if (i > 0 && "token".equals(part.substring(0, i))) {
                     try {
-                        return token.equals(java.net.URLDecoder.decode(part.substring(i + 1), "UTF-8"));
+                        return constantTimeEquals(token, java.net.URLDecoder.decode(part.substring(i + 1), "UTF-8"));
                     } catch (java.io.UnsupportedEncodingException e) {
                         return false;
                     }
@@ -172,6 +285,15 @@ public final class SdeWebServer {
             }
         }
         return false;
+    }
+
+    private static final class PayloadTooLargeException extends IOException {
+
+        private static final long serialVersionUID = 1L;
+
+        PayloadTooLargeException(String message) {
+            super(message);
+        }
     }
 
     private final class RootHandler implements HttpHandler {
@@ -196,8 +318,12 @@ public final class SdeWebServer {
                 } else {
                     handleStatic(ex, path);
                 }
+            } catch (PayloadTooLargeException e) {
+                sendJson(ex, 413, error(e.getMessage()));
             } catch (Exception e) {
                 sendJson(ex, 500, error(e.getMessage()));
+            } finally {
+                ex.close();
             }
         }
     }
@@ -209,15 +335,28 @@ public final class SdeWebServer {
     }
 
     /**
-     * 允许 UTF-8 文件名（含中文）；仍禁止路径分隔与 “..”，{@link #readExportJson} 再用 canonical 路径防穿越。
+     * 与导出写入器共享唯一文件名规则：允许合法 UTF-8 文件名（含中文），禁止路径穿越与内部保留名，
+     * {@link #readExportJson} 再用 realPath 防符号链接逃逸。
      */
     private static boolean isSafeExportFileName(String name) {
-        if (name == null || name.isEmpty()) return false;
-        if (name.contains("..") || name.indexOf('/') >= 0 || name.indexOf('\\') >= 0) return false;
-        if (name.indexOf('\0') >= 0) return false;
-        if (!name.endsWith(".json")) return false;
-        if (WORKSPACE_FILE.equals(name) || PendingDumpFiles.FILE_NAME.equals(name)) return false;
-        return true;
+        try {
+            ExportSceneWriter.requireSafeExportJsonFileName(name);
+            return true;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    private static JsonElement parseJsonOrNull(String body) {
+        if (body == null || body.trim()
+            .isEmpty()) {
+            return null;
+        }
+        try {
+            return new JsonParser().parse(body);
+        } catch (JsonParseException e) {
+            return null;
+        }
     }
 
     private void handleApi(HttpExchange ex, String path) throws Exception {
@@ -242,6 +381,10 @@ public final class SdeWebServer {
                 return;
             }
             JsonElement data = readExportJson(name);
+            if (data == null) {
+                sendJson(ex, 404, error("文件不存在"));
+                return;
+            }
             sendJson(ex, 200, data);
             return;
         }
@@ -255,8 +398,8 @@ public final class SdeWebServer {
         }
         if ("PUT".equals(method) && "/api/v1/workspace/document".equals(path)) {
             String body = readBodyUtf8(ex);
-            JsonElement el = new JsonParser().parse(body);
-            if (!el.isJsonObject()) {
+            JsonElement el = parseJsonOrNull(body);
+            if (el == null || !el.isJsonObject()) {
                 sendJson(ex, 400, error("PUT 体须为 JSON 对象"));
                 return;
             }
@@ -269,8 +412,12 @@ public final class SdeWebServer {
         }
         if ("PATCH".equals(method) && "/api/v1/workspace/document".equals(path)) {
             String body = readBodyUtf8(ex);
-            JsonObject root = new JsonParser().parse(body)
-                .getAsJsonObject();
+            JsonElement el = parseJsonOrNull(body);
+            if (el == null || !el.isJsonObject()) {
+                sendJson(ex, 400, error("PATCH 体须为 JSON 对象"));
+                return;
+            }
+            JsonObject root = el.getAsJsonObject();
             if (!root.has("patch") || !root.get("patch")
                 .isJsonObject()) {
                 sendJson(ex, 400, error("PATCH 体须含 patch 对象"));
@@ -289,13 +436,31 @@ public final class SdeWebServer {
     }
 
     private static String readBodyUtf8(HttpExchange ex) throws IOException {
-        try (InputStream in = ex.getRequestBody();
-            BufferedReader r = new BufferedReader(new InputStreamReader(in, StandardCharsets.UTF_8))) {
-            StringBuilder sb = new StringBuilder();
-            String line;
-            while ((line = r.readLine()) != null) sb.append(line)
-                .append('\n');
-            return sb.toString();
+        String contentLengthHeader = ex.getRequestHeaders()
+            .getFirst("Content-Length");
+        if (contentLengthHeader != null) {
+            try {
+                long declared = Long.parseLong(contentLengthHeader.trim());
+                if (declared > MAX_BODY_BYTES) {
+                    throw new PayloadTooLargeException("请求体超过大小上限（" + MAX_BODY_BYTES + " 字节）");
+                }
+            } catch (NumberFormatException ignored) {
+                // 交由下方流式读取做精确字节计数
+            }
+        }
+        try (InputStream in = ex.getRequestBody()) {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int total = 0;
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                total += n;
+                if (total > MAX_BODY_BYTES) {
+                    throw new PayloadTooLargeException("请求体超过大小上限（" + MAX_BODY_BYTES + " 字节）");
+                }
+                bos.write(buf, 0, n);
+            }
+            return new String(bos.toByteArray(), StandardCharsets.UTF_8);
         }
     }
 
@@ -309,19 +474,21 @@ public final class SdeWebServer {
             rel = "/index.html";
         }
         if (!rel.startsWith("/")) rel = "/" + rel;
-        if (rel.contains("..")) {
+        if (rel.contains("..") || rel.indexOf('\\') >= 0 || rel.indexOf('\0') >= 0) {
             sendJson(ex, 403, error("Forbidden"));
             return;
         }
         String resourcePath = WEB_ROOT_PREFIX + rel.substring(1);
-        InputStream in = SdeWebServer.class.getClassLoader()
+        InputStream rawStream = SdeWebServer.class.getClassLoader()
             .getResourceAsStream(resourcePath);
-        if (in == null) {
+        if (rawStream == null) {
             sendJson(ex, 404, error("Not Found: " + rel));
             return;
         }
-        byte[] data = readAllBytes(in);
-        in.close();
+        byte[] data;
+        try (InputStream in = rawStream) {
+            data = readAllBytes(in);
+        }
         String ctype = guessContentType(rel);
         ex.getResponseHeaders()
             .set("Content-Type", ctype);
@@ -344,7 +511,7 @@ public final class SdeWebServer {
     }
 
     private static String guessContentType(String path) {
-        String p = path.toLowerCase();
+        String p = path.toLowerCase(Locale.ROOT);
         if (p.endsWith(".html")) return "text/html; charset=utf-8";
         if (p.endsWith(".js")) return "application/javascript; charset=utf-8";
         if (p.endsWith(".css")) return "text/css; charset=utf-8";
@@ -366,36 +533,33 @@ public final class SdeWebServer {
         }
     }
 
-    private static java.io.File exportDir() {
-        return new java.io.File("structure_exports");
+    private static File exportDir() {
+        File override = exportDirOverride;
+        return override != null ? override : new File("structure_exports");
     }
 
-    private static java.io.File workspaceFile() {
-        return new java.io.File(exportDir(), WORKSPACE_FILE);
+    private static File workspaceFile() {
+        return new File(exportDir(), WORKSPACE_FILE);
     }
 
     private JsonArray listExportFiles() throws IOException {
-        java.io.File dir = exportDir();
+        File dir = exportDir();
         if (!dir.isDirectory()) {
             return new JsonArray();
         }
-        java.io.File[] all = dir.listFiles();
+        File[] all = dir.listFiles();
         if (all == null) {
             return new JsonArray();
         }
-        List<java.io.File> list = new ArrayList<>();
-        for (java.io.File f : all) {
-            if (f.isFile() && f.getName()
-                .endsWith(".json")) {
-                String n = f.getName();
-                if (WORKSPACE_FILE.equals(n)) continue;
-                if (PendingDumpFiles.FILE_NAME.equals(n)) continue;
+        List<File> list = new ArrayList<>();
+        for (File f : all) {
+            if (f.isFile() && isSafeExportFileName(f.getName())) {
                 list.add(f);
             }
         }
-        list.sort(Comparator.comparing(java.io.File::getName));
+        list.sort(Comparator.comparing(File::getName));
         JsonArray arr = new JsonArray();
-        for (java.io.File f : list) {
+        for (File f : list) {
             JsonObject o = new JsonObject();
             o.addProperty("name", f.getName());
             o.addProperty("size", f.length());
@@ -405,17 +569,28 @@ public final class SdeWebServer {
     }
 
     private JsonElement readExportJson(String name) throws IOException {
-        java.io.File f = new java.io.File(exportDir(), name);
-        if (!f.isFile() || !f.getCanonicalPath()
-            .startsWith(exportDir().getCanonicalPath())) {
-            throw new IOException("文件不存在");
+        Path baseDir = exportDir().toPath()
+            .toAbsolutePath()
+            .normalize();
+        if (!Files.isDirectory(baseDir)) {
+            return null;
         }
-        String text = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+        Path realBase = baseDir.toRealPath();
+        Path target = baseDir.resolve(name)
+            .normalize();
+        if (!target.startsWith(baseDir) || !baseDir.equals(target.getParent()) || !Files.isRegularFile(target)) {
+            return null;
+        }
+        Path realTarget = target.toRealPath();
+        if (!realTarget.startsWith(realBase)) {
+            return null;
+        }
+        String text = new String(Files.readAllBytes(realTarget), StandardCharsets.UTF_8);
         return new JsonParser().parse(text);
     }
 
     private JsonObject readWorkspaceDocument() throws IOException {
-        java.io.File f = workspaceFile();
+        File f = workspaceFile();
         if (!f.isFile()) {
             return new JsonObject();
         }
@@ -425,14 +600,41 @@ public final class SdeWebServer {
     }
 
     private void writeWorkspaceDocument(JsonObject doc) throws IOException {
-        java.io.File dir = exportDir();
-        if (!dir.exists() && !dir.mkdirs()) {
-            throw new IOException("无法创建目录");
+        Path baseDir = exportDir().toPath()
+            .toAbsolutePath()
+            .normalize();
+        Files.createDirectories(baseDir);
+        Path realBase = baseDir.toRealPath();
+        Path target = realBase.resolve(WORKSPACE_FILE)
+            .normalize();
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS) && Files.isSymbolicLink(target)) {
+            throw new IOException("拒绝写入符号链接工作区文件");
         }
-        Files.write(
-            workspaceFile().toPath(),
-            GSON_PRETTY.toJson(doc)
-                .getBytes(StandardCharsets.UTF_8));
+        Path tmp = Files.createTempFile(realBase, ".sde-ws-", ".tmp");
+        boolean moved = false;
+        try {
+            Files.write(
+                tmp,
+                GSON_PRETTY.toJson(doc)
+                    .getBytes(StandardCharsets.UTF_8));
+            if (Files.exists(target, LinkOption.NOFOLLOW_LINKS) && Files.isSymbolicLink(target)) {
+                throw new IOException("拒绝覆盖符号链接工作区文件");
+            }
+            try {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+            moved = true;
+        } finally {
+            if (!moved) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException ignored) {
+                    // 尽力清理临时文件
+                }
+            }
+        }
     }
 
     private JsonObject patchWorkspaceDocument(JsonObject patch) throws IOException {

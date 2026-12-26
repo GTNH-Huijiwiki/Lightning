@@ -212,7 +212,7 @@
 
 **审计**：每次调用（含拒绝）落一条 `kind=cmd-exec` 事件，`data` 含 `commandText`、`command`、`root`、`sub`、`allowed`、`decision`、`tier`、`whitelistVersion`、`timeoutMs`；执行类另带 `status`、`executedOnThread`、`serverTick`、`elapsedMs`、`reply`、`artifacts[]`。
 
-**产物归属**：`export`/`dump` 的产物由 `cmd.exec` 复制/登记进它自己 run 的 `cmd-exec/`，逐份登记 sha256；`multiblock` 是异步长跑，不在等待窗口内，如实给 `registered:false`。
+**产物归属**　`cmd.exec` 把 `export` 和 `dump` 的产物登记到当前 run 的 `cmd-exec/`，逐份记录 sha256。用例中的命令与步骤记录共享同一 run，步骤记录应写到其他目录，例如 `action/export.json`。`multiblock` 是异步长跑，不在等待窗口内，返回 `registered:false`。
 
 **`ExportSession` 互斥**：公共读写路径在同一个监视器（私有静态终态 `LOCK`）上同步，命令路径与 cp 路径共用这一把锁。世界扫描与 `jsonStringForScanCompare` 在锁外执行，只使用拷贝出的局部值。`snapshot()` 在同一临界区取走全部字段并返回不可变值对象。
 
@@ -262,7 +262,10 @@
 | `export.multiblock` | `export/<slug>.multiblock.json` | `multiblock` |
 | `export.multiblock`（报告） | `export/report.json` | `multiblock-report` |
 | `export.multiblock`（数据集） | `export/_dataset/run-NNNN/**` | `multiblock-dataset` |
-| `cmd.exec`（命令产物） | `cmd-exec/<name>.json` | `cmd-scene-file` / `registry-*` |
+| `cmd.exec`（`/sde export`） | 默认 `cmd-exec/<name>.json`，重名时用 `cmd-exec/export-<exportId>/<name>.json` | `cmd-scene-file` |
+| `cmd.exec`（`/sde dump`） | `cmd-exec/block_registry.json`、`cmd-exec/material_registry.json`、`cmd-exec/model_registry.json` | `registry-block` / `registry-material` / `registry-model` |
+
+同一 run 内，先声明的场景保留默认路径，即使它还在等待写入或最终失败。后续同名场景以及与三份注册表同名的场景使用任务 ID 子目录。旧版回报若无法关联任务 ID，重名时跳过登记并返回原因。场景路径以命令结果的 `artifacts[].path` 为准，`deferred:true` 表示待登记，最终登记结果见 `manifest.json` 和 `cp-export` 事件。
 
 投递单 `registry/dump-request.json` 是内部件，消费后删除且从不登记。
 

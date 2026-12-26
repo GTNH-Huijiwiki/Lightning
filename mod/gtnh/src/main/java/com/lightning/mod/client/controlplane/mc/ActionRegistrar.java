@@ -737,9 +737,10 @@ public final class ActionRegistrar {
                         + "线程语义：命令在 1.7.10 集成服的 \"Server thread\" 上执行（与玩家聊天框敲命令同一路径、同一线程），"
                         + "cp 动作在 Client thread 提交并阻塞等待回包；两线程通过 ExportSession 的同一把私有锁互斥，"
                         + "等待方向单一（客户端等服务端），结构上不会死锁。"
-                        + "**产物口径**：export/dump/multiblock 产生的文件落在 CWD 相对路径 structure_exports/ 下"
-                        + "（runClient 下 CWD == mcDataDir），不在 cp 的 run 目录内，故只把路径与存在性写入结果 artifacts[] 与事件流水，"
-                        + "不假造 run 清单条目；产物也不迁入 run 目录。"
+                        + "**产物口径**：集成服 export 回报文件名与任务 ID，客户端写入成功后将实际文件复制到 run 的 cmd-exec/。"
+                        + "同一 run 中重名的场景文件按任务 ID 分目录保存，路径见 artifacts[].path。"
+                        + "export 和 dump 的 artifacts[] 中 deferred=true 表示等待客户端登记，结果见 run 清单和 cp-export 事件。"
+                        + "multiblock 仅提交请求，登记产物请用 export.multiblock。"
                         + "**回报与审计**：每次调用（含拒绝）落一条 kind=cmd-exec 事件，data 含 commandText/command/sub/"
                         + "allowed/decision/status/reply/artifacts。")
                 .required(
@@ -756,7 +757,7 @@ public final class ActionRegistrar {
                 .returns(
                     "{schema, contractVersion, command, sub, tier, status(ok|no-server|timeout|exception), reply, "
                         + "replies[], replyLineCount, executedOnThread, serverTick, elapsedMs, timeoutMs, senderName, "
-                        + "sessionAfter{...同 export.session}, artifacts[{role,path,exists,note}]}。"
+                        + "runId, sessionAfter{...同 export.session}, artifacts[{role,path,exists,registered,deferred?,deadlineTicks?,note}]}。"
                         + "失败时抛：白名单外 CP-VALID-002（context.fields + context.alternatives[]）、"
                         + "无服务端玩家 CP-STATE-001、等待超时 CP-EXEC-002、命令内部异常 CP-EXEC-001")
                 .example("{\"command\":\"/sde status\",\"confirm\":true}")

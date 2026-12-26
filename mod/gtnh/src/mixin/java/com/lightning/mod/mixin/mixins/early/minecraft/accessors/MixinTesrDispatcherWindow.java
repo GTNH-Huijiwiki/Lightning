@@ -35,8 +35,6 @@ import com.lightning.mod.client.meshcapture.TessellatorCaptureState;
 @Mixin(TileEntityRendererDispatcher.class)
 public abstract class MixinTesrDispatcherWindow {
 
-    private static final float[] SDE_INV16 = new float[16];
-
     @Inject(method = "renderTileEntity", at = @At("HEAD"))
     private void sde$openTesrWindow(TileEntity te, float partialTicks, CallbackInfo ci) {
         if (!TessellatorCaptureState.areWindowsArmed() || te == null) {
@@ -49,8 +47,9 @@ public abstract class MixinTesrDispatcherWindow {
             te.zCoord,
             te.getClass()
                 .getSimpleName());
-        if (CaptureModelViewDelta.snapshotInverseCurrentModelView(SDE_INV16)) {
-            TessellatorCaptureState.armWindowModelViewBaselineInverse(SDE_INV16);
+        float[] inv16 = CaptureModelViewDelta.scratchInv16();
+        if (CaptureModelViewDelta.snapshotInverseCurrentModelView(inv16)) {
+            TessellatorCaptureState.armWindowModelViewBaselineInverse(inv16);
         }
     }
 

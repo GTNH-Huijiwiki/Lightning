@@ -36,10 +36,6 @@ import com.lightning.mod.client.meshcapture.TessellatorCaptureState;
 @Mixin(DirectTessellator.class)
 public abstract class MixinDirectTessellatorCapture {
 
-    private static final float[] SDE_INV_ARR = new float[16];
-
-    private static final double[] SDE_XYZ = new double[3];
-
     @Inject(method = "addVertex", at = @At("TAIL"))
     private void sde$afterDirectAddVertex(double x, double y, double z, CallbackInfo ci) {
         // 一次性自检：任何 DirectTessellator 顶点到达即证明钩子生效（录窗外也置位；
@@ -53,22 +49,21 @@ public abstract class MixinDirectTessellatorCapture {
         double yOffset = acc.sde$yOffset();
         double zOffset = acc.sde$zOffset();
         // DirectTessellator.addVertex 写入缓冲的是 (float)(x+offset)——按缓冲实际值记录（忠实复现）
-        SDE_XYZ[0] = (float) (x + xOffset);
-        SDE_XYZ[1] = (float) (y + yOffset);
-        SDE_XYZ[2] = (float) (z + zOffset);
-        if (TessellatorCaptureState.isModelViewTransformArmed()
-            && TessellatorCaptureState.hasActiveModelViewBaseline()) {
-            TessellatorCaptureState.copyActiveModelViewBaselineInverse(SDE_INV_ARR);
-            CaptureModelViewDelta.transformByBaselineDelta(SDE_INV_ARR, SDE_XYZ);
+        double[] xyz = CaptureModelViewDelta.scratchXyz();
+        xyz[0] = (float) (x + xOffset);
+        xyz[1] = (float) (y + yOffset);
+        xyz[2] = (float) (z + zOffset);
+        if (TessellatorCaptureState.isModelViewTransformArmed()) {
+            CaptureModelViewDelta.transformByActiveModelView(xyz, false);
         }
         double u = acc.sde$textureU();
         double v = acc.sde$textureV();
         int colorArgb = acc.sde$hasColor() ? acc.sde$color() : 0xFFFFFFFF;
         int brightness = acc.sde$hasBrightness() ? acc.sde$brightness() : 0;
         TessellatorCaptureState.onVertexRecorded(
-            SDE_XYZ[0],
-            SDE_XYZ[1],
-            SDE_XYZ[2],
+            xyz[0],
+            xyz[1],
+            xyz[2],
             u,
             v,
             brightness,

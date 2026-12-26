@@ -434,9 +434,10 @@ public final class ExportMultiblockAction extends SteppingActionBase {
         try {
             Path root = new File(datasetDir, runDirName).toPath();
             List<Path> files = new ArrayList<Path>();
-            Files.walk(root)
-                .filter(Files::isRegularFile)
-                .forEach(files::add);
+            try (java.util.stream.Stream<Path> walk = Files.walk(root)) {
+                walk.filter(Files::isRegularFile)
+                    .forEach(files::add);
+            }
             java.util.Collections.sort(files);
             for (Path p : files) {
                 String rel = prefix + runDirName

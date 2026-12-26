@@ -8,6 +8,7 @@ import net.minecraft.entity.player.EntityPlayerMP;
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
 import com.lightning.mod.client.controlplane.core.ActionContext;
+import com.lightning.mod.client.controlplane.core.ArtifactStore;
 import com.lightning.mod.client.controlplane.core.Contract;
 import com.lightning.mod.client.controlplane.core.ControlAction;
 import com.lightning.mod.client.controlplane.core.CpException;
@@ -16,6 +17,9 @@ import com.lightning.mod.client.controlplane.core.EventStream;
 import com.lightning.mod.client.controlplane.core.Json;
 import com.lightning.mod.client.controlplane.mc.CpLog;
 import com.lightning.mod.client.controlplane.mc.WorldRuntime;
+import com.lightning.mod.core.session.ExportSceneWriter;
+import com.lightning.mod.core.session.SceneExportTracker;
+import com.lightning.mod.server.command.CommandSde;
 
 /**
  * {@code cmd.exec}：白名单内 {@code /sde} 子命令的**服务端线程**执行通道（命令通道的承重件）。
@@ -50,12 +54,8 @@ import com.lightning.mod.client.controlplane.mc.WorldRuntime;
  * {@code reply}（真实回报全文）、{@code artifacts}（本次命令声明的产物路径）。
  *
  * <p>
- * 产物登记：{@code export}/{@code dump} 会产生文件（{@code structure_exports/...}）。这些文件落在
- * <b>CWD 相对路径</b>下（{@code runClient} 下 CWD == mcDataDir），<b>不在</b> cp 的 run 目录内，
- * 因此本动作<b>把路径与是否存在如实写进结果的 {@code artifacts[]}</b>，但不假造 run 清单条目——
- * 产物纪律收口（迁入 run 目录并入哈希清单）属后续范围，本次不搬迁。
- * 这符合「产物显式：每个动作声明它产出什么」：声明了、可发现（事件流水 + 结果字段），
- * 只是不走 run 清单那条尚未迁移的路径。
+ * 集成服与客户端共享 {@link SceneExportTracker}。场景文件与注册表在客户端后续 tick
+ * 写出，由 {@link CommandArtifactRegistrar} 登记到本次 run。
  *
  * <h2>D1/D3/D4 自检口径</h2>
  *
@@ -128,7 +128,7 @@ public final class CmdExecAction implements ControlAction {
         // run 归属（单一归属 + run 由发起方持有）：命令通道的产物同样要进 run 清单。
         // run 由**发起方**持有——这里就是发起方（cmd.exec 自己开 run，caseId="cmd-exec"）。
         // 只有会产出文件的子命令才开 run（否则每次只读命令都留一个空 run 目录，污染产物面）。
-        com.lightning.mod.client.controlplane.core.ArtifactStore.Run run = null;
+        ArtifactStore.Run run = null;
         if (PRODUCING_SUBS.contains(parsed.sub)) {
             run = ctx.beginRun("cmd-exec");
         }
@@ -165,7 +165,7 @@ public final class CmdExecAction implements ControlAction {
         // 这是附加字段（不是替代）——export.session 仍是唯一的结构化读面，此处只是省一次往返。
         result.add("sessionAfter", ExportSessionAction.snapshotJson());
 
-        JsonArray artifacts = artifactsFor(parsed.sub, r, ctx, run);
+        JsonArray artifacts = artifactsFor(parsed.sub, r, run);
         result.add("artifacts", artifacts);
 
         JsonObject data = auditData(raw, parsed, true, entry, timeoutMs);
@@ -393,10 +393,8 @@ public final class CmdExecAction implements ControlAction {
      * 命令通道的两类产物在命令返回时<b>都还不是终态</b>：
      *
      * <ul>
-     * <li><b>{@code export}</b>：服务端线程先写一份 {@code geometryPhase=scan} 中间态并投网络包，
-     * 客户端在<b>下一个 tick</b> 才用 enrich 覆盖写同名文件。命令返回时复制 = 复制到<b>半成品</b>
-     * （实测：登记下来的产物 {@code geometryPhase=scan}、带 {@code cellTypes}/{@code worldGrid}，
-     * 与 cp 通道的 baked 产物语义不同 ⇒ D2 必然判红，且红得没有意义）。</li>
+     * <li><b>{@code export}</b>：服务端在内存中生成扫描数据并发包。客户端完成烘焙与原子写入后，
+     * 追踪记录才会给出本次产物的实际路径。提前读取可能误登记同名旧成品。</li>
      * <li><b>{@code dump}</b>：三份注册表由<b>客户端 tick</b>写出，命令返回时还不存在。</li>
      * </ul>
      *
@@ -416,45 +414,32 @@ public final class CmdExecAction implements ControlAction {
      * ——它是异步长跑（客户端 tick 在主菜单后执行），且落点是配置项决定的目录，不在本动作的登记面内。
      * 要它进清单请用 {@code export.multiblock}（长跑 + 逐份登记）。
      */
-    private static JsonArray artifactsFor(String sub, ServerCommandInvoker.Result r, ActionContext ctx,
-        com.lightning.mod.client.controlplane.core.ArtifactStore.Run run) {
+    static JsonArray artifactsFor(String sub, ServerCommandInvoker.Result r, ArtifactStore.Run run) {
         JsonArray arr = new JsonArray();
         if ("export".equals(sub)) {
-            // 产物路径要等命令跑完才知道（outputName 可被 setname 改过）：从回报里读回权威路径。
-            String path = firstMatch(r.replyText(), "已写出场景文件: ");
-            if (path == null) {
-                addArtifact(
-                    arr,
-                    "scene-file",
-                    "<cwd>/structure_exports/<outputName>.json",
-                    false,
-                    null,
-                    null,
-                    "命令回报里没有「已写出场景文件: 」行——命令语义失败（无选区/无帧），本次无产物");
+            CommandArtifactRegistrar.SceneFile scene;
+            try {
+                scene = sceneForReply(r.replyText(), run);
+            } catch (IllegalArgumentException e) {
+                addArtifact(arr, "scene-file", "cmd-exec/<outputName>.json", false, null, null, e.getMessage());
                 return arr;
             }
-            File src = new File(path);
-            String rel = "cmd-exec/" + src.getName();
             if (run == null) {
-                addArtifact(arr, "scene-file", path, src.isFile(), null, null, "未开 run（无可登记目标），只声明路径");
+                addArtifact(arr, "scene-file", scene.relPath, false, null, null, "未开 run，无法登记场景文件");
                 return arr;
             }
-            // 延迟登记：等客户端 enrich 把它覆盖成 Envelope（或显式 Plain/Raw）后再复制。
-            CommandArtifactRegistrar.enqueue(
-                new CommandArtifactRegistrar.SceneFile(
-                    src,
-                    run.runId(),
-                    rel,
-                    CommandArtifactRegistrar.DEFAULT_DEADLINE_TICKS));
-            addArtifact(
+            CommandArtifactRegistrar.enqueue(scene);
+            JsonObject declared = addArtifact(
                 arr,
                 "scene-file",
-                rel,
-                src.isFile(),
+                scene.relPath,
+                false,
                 null,
                 null,
-                "已排入延迟登记（deferred）：服务端先写 scan 中间态，客户端下一个 tick 用 enrich 覆盖为 baked+Envelope；"
-                    + "等它成为终态后复制进 run 并登记 sha256（见 cp-export 事件与 run 清单）");
+                "已排入延迟登记（deferred），客户端写入 Envelope 或 Plain 后复制进 run 并登记 sha256");
+            if (scene.exportId() > 0) {
+                declared.addProperty("exportId", scene.exportId());
+            }
             return arr;
         }
         if ("dump".equals(sub)) {
@@ -496,7 +481,7 @@ public final class CmdExecAction implements ControlAction {
                 new CommandArtifactRegistrar.RegistryFiles(
                     req,
                     dumpDir,
-                    new String[] { "block_registry.json", "material_registry.json", "model_registry.json" },
+                    REGISTRY_FILES,
                     run.runId(),
                     "cmd-exec",
                     CommandArtifactRegistrar.DEFAULT_DEADLINE_TICKS));
@@ -525,11 +510,71 @@ public final class CmdExecAction implements ControlAction {
         return arr;
     }
 
+    /** 仅旧版路径回报允许缺少任务 ID。带 ID 时必须精确匹配，不能改查同名的其他任务。 */
+    static CommandArtifactRegistrar.SceneFile sceneForReply(String reply, ArtifactStore.Run run) {
+        String fileName = firstMatch(reply, CommandSde.EXPORT_FILE_REPLY);
+        File legacyFile = null;
+        if (fileName == null) {
+            String path = firstMatch(reply, "已提交客户端烘焙导出（完成后写入）: ");
+            if (path == null) {
+                path = firstMatch(reply, "已写出场景文件: ");
+            }
+            if (path == null) {
+                throw new IllegalArgumentException("命令回报缺少导出文件名，本次无产物");
+            }
+            legacyFile = new File(path);
+            fileName = legacyFile.getName();
+        }
+        ExportSceneWriter.requireSafeExportJsonFileName(fileName);
+        SceneExportTracker.Record rec;
+        if (legacyFile != null && !reply.contains(CommandSde.EXPORT_ID_REPLY)) {
+            rec = SceneExportTracker.latest(fileName);
+        } else {
+            String id = firstMatch(reply, CommandSde.EXPORT_ID_REPLY);
+            try {
+                rec = SceneExportTracker.findById(Long.parseLong(id));
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("导出任务 ID 缺失或无效，未登记场景文件");
+            }
+            if (rec == null || !fileName.equals(rec.fileName())) {
+                throw new IllegalArgumentException("导出任务 " + id + " 不存在或文件名不匹配，未登记场景文件");
+            }
+        }
+        String relPath = "cmd-exec/" + fileName;
+        if (run != null && (isRegistryFile(fileName) || !run.reserveArtifactPath(relPath))) {
+            if (rec == null) {
+                throw new IllegalArgumentException("产物路径已占用且旧版回报缺少任务 ID，未登记场景文件");
+            }
+            // 独立子目录不会与用户设置的任意同名或带后缀文件冲突，也不增加文件名长度。
+            relPath = "cmd-exec/export-" + rec.id() + "/" + fileName;
+            if (!run.reserveArtifactPath(relPath)) {
+                throw new IllegalArgumentException("导出任务 " + rec.id() + " 的产物路径已占用，未登记场景文件");
+            }
+        }
+        return new CommandArtifactRegistrar.SceneFile(
+            legacyFile,
+            run == null ? null : run.runId(),
+            relPath,
+            CommandArtifactRegistrar.DEFAULT_DEADLINE_TICKS,
+            rec);
+    }
+
+    private static final String[] REGISTRY_FILES = { "block_registry.json", "material_registry.json", "model_registry.json" };
+
+    private static boolean isRegistryFile(String name) {
+        for (String file : REGISTRY_FILES) {
+            if (file.equalsIgnoreCase(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** 会产出文件的子命令（只有这些才开 run）。 */
     private static final java.util.Set<String> PRODUCING_SUBS = new java.util.HashSet<String>(
         java.util.Arrays.asList("export", "dump", "multiblock"));
 
-    private static void addArtifact(JsonArray arr, String role, String path, boolean exists, String sha256, Long bytes,
+    private static JsonObject addArtifact(JsonArray arr, String role, String path, boolean exists, String sha256, Long bytes,
         String note) {
         JsonObject o = new JsonObject();
         o.addProperty("role", role);
@@ -551,6 +596,7 @@ public final class CmdExecAction implements ControlAction {
             o.addProperty("deadlineTicks", CommandArtifactRegistrar.DEFAULT_DEADLINE_TICKS);
         }
         arr.add(o);
+        return o;
     }
 
     /** 从回报全文里取某个前缀之后的第一个非空行（取不到返回 null）。 */

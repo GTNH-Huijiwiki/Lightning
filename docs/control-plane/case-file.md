@@ -77,7 +77,7 @@ world → capture → build → read → action → export → cameras → crite
 校验口径（`case.validate` 与 `case.run` 同源）：
 
 1. `action` 必填且必须以 `read.` 开头（`CaseValidator.READ_ACTION_PREFIX`）。动作是否已注册由执行期判定（`CP-VALID-001`，`context.registered` 给出全部已注册动作名）。
-2. `path` 必填、必须是 run 目录内的合法相对路径（拒绝路径穿越）；同一用例内不得重复，也不得与运行器自身产物（`manifest.json`、`criteria.json`、`evidence.json`、`observation.json`）重名。
+2. `path` 必填，必须是 run 目录内的合法相对路径。同一用例内不得重复，也不得与运行器自身产物（`manifest.json`、`criteria.json`、`evidence.json`、`observation.json`）重名。run 根目录下的 `cmd-exec/` 专供命令产物使用，`read` 和 `action` 步骤均不得占用该目录及其子路径。
 3. 空 `read` 段给 warning，不是错误。
 4. 读面步骤必须是同步动作（`read.*` 全部是）。
 5. `role` 缺省时按动作名派生（`read.blocks` → `read-blocks`）。
@@ -148,7 +148,7 @@ world → capture → build → read → action → export → cameras → crite
 ### 校验口径
 
 1. `action` 必填；不得是收尾原语——`core.shutdown` 被 `CaseValidator.ACTION_FORBIDDEN` 拒绝（它会让本作业后续段不再执行，收尾由驱动在整跑结束后单独发起）。
-2. `path` 必填、必须是 run 目录内的合法相对路径；同一用例内不得重复，也不得与运行器自身产物重名。
+2. `path` 必填，必须是 run 目录内的合法相对路径。同一用例内不得重复，也不得与运行器自身产物重名。与 §3.1 相同，路径规范化后若占用根目录下的 `cmd-exec/`（忽略大小写），校验返回 `CP-VALID-002`。旧用例请将步骤记录移到其他路径，例如 `action/export.json`，同步调整引用步骤记录的判据与证据。引用命令产物本身的路径仍然有效。
 3. `expect`（可选）形态为 `{RFC 6901 指针: 期望值}`，一个对象内可放多条，全部必须命中：空对象是错误（空断言集永远通过，属必须排除的失效形态）；指针必以 `/` 开头（`""` 表示整棵结果对象）；单步上限 64 条（`CaseValidator.MAX_STEP_EXPECT`）；求值走 `Json.resolvePointer`，与 `json-field`/`te-state-equals` 判据同一实现。
 4. 动作是否已注册、是同步还是步进，由执行期判定（`CP-VALID-001`，`context.registered` 给出全部已注册动作名）。非输入族的步进动作一律拒（`CP-VALID-002`）。
 5. `role` 缺省时按动作名派生（`player.place_block` → `action-player-place_block`）。

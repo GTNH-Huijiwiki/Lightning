@@ -1649,9 +1649,11 @@ public final class ShotExecutor {
             }
             java.lang.reflect.Field pt = PARTIAL_TICKS;
             if (pt == null) {
-                pt = timer.getClass()
-                    .getField("renderPartialTicks");
+                pt = resolveTimerField(timer.getClass(), "field_74281_c", "renderPartialTicks");
                 PARTIAL_TICKS = pt;
+            }
+            if (pt == null) {
+                return 1.0F;
             }
             return pt.getFloat(timer);
         } catch (Throwable t) {
@@ -1659,21 +1661,27 @@ public final class ShotExecutor {
         }
     }
 
-    /** {@code Minecraft.timer} 反射句柄（静态缓存）。 */
+    private static java.lang.reflect.Field resolveTimerField(Class<?> owner, String... names) {
+        for (String name : names) {
+            try {
+                java.lang.reflect.Field f = owner.getDeclaredField(name);
+                f.setAccessible(true);
+                return f;
+            } catch (Throwable ignored) {
+                // 尝试下一个候选名（SRG / MCP）
+            }
+        }
+        return null;
+    }
+
+    /** {@code Minecraft.timer}（SRG {@code field_71428_T}）反射句柄（静态缓存）。 */
     private static final java.lang.reflect.Field TIMER;
 
-    /** {@code Timer.renderPartialTicks} 反射句柄（静态缓存）。 */
-    private static java.lang.reflect.Field PARTIAL_TICKS;
+    /** {@code Timer.renderPartialTicks}（SRG {@code field_74281_c}）反射句柄（静态缓存）。 */
+    private static volatile java.lang.reflect.Field PARTIAL_TICKS;
 
     static {
-        java.lang.reflect.Field timer = null;
-        try {
-            timer = Minecraft.class.getDeclaredField("timer");
-            timer.setAccessible(true);
-        } catch (Throwable t) {
-            timer = null;
-        }
-        TIMER = timer;
+        TIMER = resolveTimerField(Minecraft.class, "field_71428_T", "timer");
     }
 
     private static String describe(Throwable t) {

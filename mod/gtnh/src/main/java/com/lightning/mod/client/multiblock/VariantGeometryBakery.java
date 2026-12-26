@@ -29,6 +29,8 @@ import com.lightning.mod.client.export.MaterialBlendMode;
 import com.lightning.mod.client.meshcapture.MeshCaptureService;
 import com.lightning.mod.client.meshcapture.TessellatorCaptureState;
 import com.lightning.mod.client.meshcapture.TessellatorCaptureState.CapturedBlockInstance;
+import com.lightning.mod.client.meshcapture.env.CaptureEnvironmentRegistry;
+import com.lightning.mod.client.meshcapture.env.CaptureProbeContext;
 import com.lightning.mod.client.meshcapture.postrender.MeshCaptureBlockPostRenderContext;
 import com.lightning.mod.client.meshcapture.postrender.MeshCaptureBlockPostRenderRegistry;
 import com.lightning.mod.client.meshcapture.primary.BlockPrimaryCaptureContext;
@@ -110,6 +112,9 @@ public final class VariantGeometryBakery {
         Minecraft mc = Minecraft.getMinecraft();
         ProbeCaptureEnvironment env = ProbeCaptureEnvironment.begin(mc, world, renderInfoFallback);
         try {
+            // 冷启动（例如从主菜单直接执行 export.multiblock）时，先确保环境事实快照已探测一次（已缓存时零成本），
+            // 避免逐格 TESR 策略读到 UNKNOWN 而跳过 Angelica 缓存开关临时关闭。
+            CaptureEnvironmentRegistry.snapshot(CaptureProbeContext.captureSession(System.nanoTime(), false), false);
             return captureInternal(
                 world,
                 controllerX,

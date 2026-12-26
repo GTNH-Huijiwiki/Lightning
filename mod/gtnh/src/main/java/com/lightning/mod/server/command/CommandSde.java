@@ -1,7 +1,5 @@
 package com.lightning.mod.server.command;
 
-import java.nio.file.Files;
-import java.nio.file.Paths;
 import java.util.List;
 
 import net.minecraft.command.CommandBase;
@@ -18,14 +16,20 @@ import net.minecraft.util.MovingObjectPosition;
 import com.google.gson.JsonObject;
 import com.lightning.mod.config.SdeMultiblockConfig;
 import com.lightning.mod.core.session.ExportSession;
+import com.lightning.mod.core.session.SceneExportTracker;
 import com.lightning.mod.core.session.SdeSelectionMode;
 import com.lightning.mod.core.util.RayTraceUtil;
 import com.lightning.mod.network.SdeNetwork;
+import com.lightning.mod.network.packet.PacketEnrichExportedScene;
 import com.lightning.mod.server.SdePermissions;
 import com.lightning.mod.server.SdeServerRecordScheduler;
 import com.lightning.mod.server.web.SdeWebServer;
 
 public class CommandSde extends CommandBase {
+
+    /** 集成服 cmd.exec 根据这两行关联客户端写入结果。 */
+    public static final String EXPORT_FILE_REPLY = "已提交客户端烘焙导出，文件名:";
+    public static final String EXPORT_ID_REPLY = "导出任务ID:";
 
     @Override
     public String getCommandName() {
@@ -188,11 +192,27 @@ public class CommandSde extends CommandBase {
                     if (!checkPlayer(sender)) return;
                     EntityPlayerMP exporter = (EntityPlayerMP) sender;
                     boolean writeRaw = args.length >= 2 && "raw".equalsIgnoreCase(args[1]);
-                    String path = s.exportToFile();
-                    sender.addChatMessage(new ChatComponentText("SDE: 已写出场景文件: " + path));
-                    java.io.File outFile = new java.io.File(path);
-                    byte[] payload = Files.readAllBytes(Paths.get(path));
-                    SdeNetwork.sendEnrichExportedScene(exporter, outFile.getName(), payload, writeRaw);
+                    ExportSession.ScanExport scan = s.buildScanExport();
+                    if (scan.utf8Bytes.length > PacketEnrichExportedScene.MAX_PAYLOAD) {
+                        throw new IllegalStateException(
+                            "扫描中间态体积（" + scan.utf8Bytes.length
+                                + " 字节）超过单包传输上限（"
+                                + PacketEnrichExportedScene.MAX_PAYLOAD
+                                + " 字节），请缩小选区或减少帧数");
+                    }
+                    if (!SdeNetwork.isReady()) {
+                        throw new IllegalStateException("网络通道未初始化，无法投递客户端烘焙导出");
+                    }
+                    SceneExportTracker.Record exportRec = SceneExportTracker.begin(scan.fileName);
+                    try {
+                        SdeNetwork
+                            .sendEnrichExportedScene(exporter, exportRec.id(), scan.fileName, scan.utf8Bytes, writeRaw);
+                    } catch (RuntimeException ex) {
+                        SceneExportTracker.markSendFailed(exportRec, ex.getMessage());
+                        throw ex;
+                    }
+                    sender.addChatMessage(new ChatComponentText("SDE: " + EXPORT_FILE_REPLY + " " + scan.fileName));
+                    sender.addChatMessage(new ChatComponentText("SDE: " + EXPORT_ID_REPLY + " " + exportRec.id()));
                     break;
                 case "dump":
                     if (!checkPlayer(sender)) return;
@@ -294,11 +314,31 @@ public class CommandSde extends CommandBase {
                     String name = args.length >= 2 ? joinArgs(args, 1) : "export";
                     s.setOutputName(name);
                     s.record(exp);
-                    String expPath = s.exportToFile();
-                    java.io.File expFile = new java.io.File(expPath);
-                    byte[] expPayload = Files.readAllBytes(Paths.get(expPath));
-                    SdeNetwork.sendEnrichExportedScene(exp, expFile.getName(), expPayload, false);
-                    sender.addChatMessage(new ChatComponentText("SDE: 已导出 " + name + " → " + expFile.getName()));
+                    ExportSession.ScanExport quickScan = s.buildScanExport();
+                    if (quickScan.utf8Bytes.length > PacketEnrichExportedScene.MAX_PAYLOAD) {
+                        throw new IllegalStateException(
+                            "扫描中间态体积（" + quickScan.utf8Bytes.length
+                                + " 字节）超过单包传输上限（"
+                                + PacketEnrichExportedScene.MAX_PAYLOAD
+                                + " 字节），请缩小选区或减少帧数");
+                    }
+                    if (!SdeNetwork.isReady()) {
+                        throw new IllegalStateException("网络通道未初始化，无法投递客户端烘焙导出");
+                    }
+                    SceneExportTracker.Record quickRec = SceneExportTracker.begin(quickScan.fileName);
+                    try {
+                        SdeNetwork.sendEnrichExportedScene(
+                            exp,
+                            quickRec.id(),
+                            quickScan.fileName,
+                            quickScan.utf8Bytes,
+                            false);
+                    } catch (RuntimeException ex) {
+                        SceneExportTracker.markSendFailed(quickRec, ex.getMessage());
+                        throw ex;
+                    }
+                    sender
+                        .addChatMessage(new ChatComponentText("SDE: 已提交客户端烘焙导出 " + name + " → " + quickScan.fileName));
                 }
                     break;
                 default:

@@ -357,6 +357,214 @@ public class ExportSceneWriterTest {
         }
     }
 
+    /** 路径穿越文件名必须在写盘与设置阶段被显式拒绝，不得在目标目录外落盘。 */
+    @Test
+    public void writeToAndSetOutputNameRejectPathTraversal() throws Exception {
+        java.nio.file.Path tmp = java.nio.file.Files.createTempDirectory("sde-export-traversal");
+        try {
+            java.io.File outDir = new java.io.File(tmp.toFile(), "exports");
+            String[] badNames = { "../escape", "..\\escape", "a/b", "a\\b", "C:evil", "..", ".", "bad\0name", "   ",
+                "v1.", " leading", "trailing ", "_sde_workspace", "pending_dump", "PENDING_DUMP" };
+            for (String bad : badNames) {
+                try {
+                    ExportSceneWriter.writeTo(outDir, bad, "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                    fail("writeTo 应拒绝非法文件名: " + bad);
+                } catch (IllegalArgumentException expected) {
+                    // 预期
+                }
+                try {
+                    ExportSceneWriter.writeTextTo(outDir, bad, "{}");
+                    fail("writeTextTo 应拒绝非法文件名: " + bad);
+                } catch (IllegalArgumentException expected) {
+                    // 预期
+                }
+                try {
+                    ExportSession.get()
+                        .setOutputName(bad);
+                    fail("setOutputName 应拒绝非法文件名: " + bad);
+                } catch (IllegalArgumentException expected) {
+                    // 预期
+                }
+            }
+            assertFalse("被拒绝后不应在父目录写出逃逸文件", new java.io.File(tmp.toFile(), "escape.json").exists());
+
+            // 合法 UTF-8（含中文与中间点号）在服务端写出与客户端接收两端严格同源一致
+            String[] goodNames = { "demo", "v1.0", "高炉_v2.9" };
+            for (String good : goodNames) {
+                java.io.File written = ExportSceneWriter
+                    .writeTo(outDir, good, "{}".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                assertTrue(written.isFile());
+                assertEquals(good + ".json", written.getName());
+                assertEquals(
+                    "服务端写出的文件名在客户端烘焙入口必须同源通过",
+                    written.getName(),
+                    ExportSceneWriter.requireSafeExportJsonFileName(written.getName()));
+            }
+        } finally {
+            deleteRecursively(tmp.toFile());
+        }
+    }
+
+    /** Envelope 编码器在上限前一字节、刚好到上限、超一字节处与 Web 解码端对称。 */
+    @Test
+    public void sceneEnvelopeBuilderEnforcesSymmetricMaxBodyBytes() {
+        JsonObject doc = ExportSceneWriter.buildDocument(meta(), frames(0), ExportSceneWriter.Shape.WORLD, null, null);
+        // 先无上限编码拿到真实解压后字节长度（验证 exact boundary）
+        JsonObject baseline = com.lightning.mod.client.export.SceneEnvelopeBuilder.toEnvelope(doc, Integer.MAX_VALUE);
+        byte[] gz = java.util.Base64.getDecoder()
+            .decode(
+                baseline.get("payload")
+                    .getAsString());
+        int exactBytes;
+        try (java.util.zip.GZIPInputStream in = new java.util.zip.GZIPInputStream(
+            new java.io.ByteArrayInputStream(gz))) {
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) >= 0) {
+                bos.write(buf, 0, n);
+            }
+            exactBytes = bos.size();
+        } catch (Exception e) {
+            throw new RuntimeException(e);
+        }
+
+        // 上限 +1 与刚好等于上限：均成功
+        assertNotNull(com.lightning.mod.client.export.SceneEnvelopeBuilder.toEnvelope(doc, exactBytes + 1));
+        assertNotNull(com.lightning.mod.client.export.SceneEnvelopeBuilder.toEnvelope(doc, exactBytes));
+
+        // 超过上限 1 字节：显式拒绝
+        try {
+            com.lightning.mod.client.export.SceneEnvelopeBuilder.toEnvelope(doc, exactBytes - 1);
+            fail("正文超过上限 1 字节时应拒绝编码");
+        } catch (IllegalArgumentException expected) {
+            assertTrue(
+                expected.getMessage()
+                    .contains("超过可读上限"));
+        }
+    }
+
+    /**
+     * 两段同名导出防丢旧成品回归测试：
+     * 覆盖「重复同名导出成功」「烘焙后 Envelope 超限失败」「烘焙阶段异常」三种结果，
+     * 比较失败前后磁盘上的已有成品字节必须逐字节保持不变。
+     */
+    @Test
+    public void twoStageSameNameExportPreservesExistingFileOnFailureAndReplacesOnSuccess() throws Exception {
+        java.nio.file.Path tmp = java.nio.file.Files.createTempDirectory("sde-two-stage-export");
+        SceneExportTracker.clearForTest();
+        ExportSession s = ExportSession.get();
+        try {
+            s.clearFramesForTest();
+            s.setOutputName("demo");
+            s.registerFrameForTest(0, "{\"geometryPhase\":\"scan\",\"id\":\"demo\",\"cellGrid\":[[[0]]]}");
+
+            // 磁盘上已有同名旧成品
+            byte[] oldFinishedBytes = "{\"documentFormat\":\"Envelope\",\"payloadEncoding\":\"gzip+base64\",\"meta\":{\"id\":\"old\"},\"payload\":\"e30=\"}"
+                .getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            java.io.File target = ExportSceneWriter.writeJsonFile(tmp.toFile(), "demo.json", oldFinishedBytes);
+
+            // 1) 服务端 buildScanExport 仅在内存构造扫描数据，绝不提前覆盖磁盘旧成品
+            ExportSession.ScanExport scan = s.buildScanExport();
+            assertEquals("demo.json", scan.fileName);
+            assertTrue(scan.utf8Bytes.length > 0);
+            assertTrue(
+                "服务端内存构造扫描包时不得修改磁盘旧成品",
+                java.util.Arrays.equals(oldFinishedBytes, java.nio.file.Files.readAllBytes(target.toPath())));
+
+            // 验证 PacketEnrichExportedScene 编解码往返（携带显式 exportId，且超限丢弃正文时仍保留 exportId）
+            SceneExportTracker.Record recOver = SceneExportTracker.begin(scan.fileName);
+            com.lightning.mod.network.packet.PacketEnrichExportedScene pktOut = new com.lightning.mod.network.packet.PacketEnrichExportedScene(
+                recOver.id(),
+                scan.fileName,
+                scan.utf8Bytes,
+                false);
+            io.netty.buffer.ByteBuf buf = io.netty.buffer.Unpooled.buffer();
+            pktOut.toBytes(buf);
+            com.lightning.mod.network.packet.PacketEnrichExportedScene pktIn = new com.lightning.mod.network.packet.PacketEnrichExportedScene();
+            pktIn.fromBytes(buf);
+            buf.release();
+            assertEquals(recOver.id(), pktIn.exportId);
+            assertEquals("demo.json", pktIn.fileName);
+            assertTrue(java.util.Arrays.equals(scan.utf8Bytes, pktIn.utf8Json));
+
+            // 模拟超限包解码：正文清空但 exportId 与 fileName 仍可读，以便客户端精确结算对应任务
+            io.netty.buffer.ByteBuf oversizedBuf = io.netty.buffer.Unpooled.buffer();
+            cpw.mods.fml.common.network.ByteBufUtils.writeUTF8String(oversizedBuf, scan.fileName);
+            oversizedBuf.writeLong(recOver.id());
+            oversizedBuf.writeBoolean(false);
+            oversizedBuf.writeInt(com.lightning.mod.network.packet.PacketEnrichExportedScene.MAX_PAYLOAD + 1);
+            com.lightning.mod.network.packet.PacketEnrichExportedScene pktOversized = new com.lightning.mod.network.packet.PacketEnrichExportedScene();
+            pktOversized.fromBytes(oversizedBuf);
+            oversizedBuf.release();
+            assertEquals(recOver.id(), pktOversized.exportId);
+            assertEquals(0, pktOversized.utf8Json.length);
+
+            // 2) 烘焙后 Envelope 超限失败：旧成品逐字节保留，追踪器按 exportId 记 FAILED
+            JsonObject bakedBig = new JsonParser()
+                .parse(new String(pktIn.utf8Json, java.nio.charset.StandardCharsets.UTF_8))
+                .getAsJsonObject();
+            bakedBig.addProperty("geometryPhase", "baked");
+            bakedBig.add("blockPalette", new JsonArray());
+            try {
+                ExportSceneWriter.writeBakedExportFile(tmp.toFile(), pktIn.fileName, bakedBig, false, 16);
+                fail("超限时必须拒绝写入");
+            } catch (IllegalArgumentException expected) {
+                SceneExportTracker.markFailed(pktIn.exportId, expected.getMessage());
+            }
+            assertEquals(SceneExportTracker.State.FAILED, recOver.state());
+            assertTrue(
+                "Envelope 超限失败后已有旧成品必须逐字节原样保留",
+                java.util.Arrays.equals(oldFinishedBytes, java.nio.file.Files.readAllBytes(target.toPath())));
+
+            // 3) 烘焙阶段异常（未到写盘）：旧成品同样逐字节保留，追踪器按 exportId 记 FAILED
+            SceneExportTracker.Record recErr = SceneExportTracker.begin(pktIn.fileName);
+            try {
+                throw new RuntimeException("simulated baking error");
+            } catch (RuntimeException expected) {
+                SceneExportTracker.markFailed(recErr.id(), expected.getMessage());
+            }
+            assertEquals(SceneExportTracker.State.FAILED, recErr.state());
+            assertTrue(
+                "烘焙异常后已有旧成品必须逐字节原样保留",
+                java.util.Arrays.equals(oldFinishedBytes, java.nio.file.Files.readAllBytes(target.toPath())));
+
+            // 4) 重复同名导出成功：原子替换为新成品，追踪器按 exportId 记 SUCCEEDED
+            SceneExportTracker.Record recOk = SceneExportTracker.begin(pktIn.fileName);
+            JsonObject bakedOk = new JsonParser()
+                .parse(new String(pktIn.utf8Json, java.nio.charset.StandardCharsets.UTF_8))
+                .getAsJsonObject();
+            bakedOk.addProperty("geometryPhase", "baked");
+            bakedOk.addProperty("id", "demo-v2");
+            bakedOk.add("blockPalette", new JsonArray());
+            java.io.File written = ExportSceneWriter.writeBakedExportFile(
+                tmp.toFile(),
+                pktIn.fileName,
+                bakedOk,
+                false,
+                com.lightning.mod.client.export.SceneEnvelopeBuilder.MAX_ENVELOPE_BODY_BYTES);
+            SceneExportTracker.markSucceeded(recOk.id(), written);
+            assertEquals(SceneExportTracker.State.SUCCEEDED, recOk.state());
+            byte[] newBytes = java.nio.file.Files.readAllBytes(target.toPath());
+            assertFalse("成功后应替换为新成品", java.util.Arrays.equals(oldFinishedBytes, newBytes));
+            JsonObject newEnv = new JsonParser().parse(new String(newBytes, java.nio.charset.StandardCharsets.UTF_8))
+                .getAsJsonObject();
+            assertEquals(
+                "Envelope",
+                newEnv.get("documentFormat")
+                    .getAsString());
+            assertEquals(
+                "demo-v2",
+                newEnv.getAsJsonObject("meta")
+                    .get("id")
+                    .getAsString());
+        } finally {
+            s.clearFramesForTest();
+            SceneExportTracker.clearForTest();
+            deleteRecursively(tmp.toFile());
+        }
+    }
+
     private static void deleteRecursively(java.io.File f) {
         java.io.File[] kids = f.listFiles();
         if (kids != null) {

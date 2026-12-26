@@ -55,6 +55,7 @@ import { Context } from '@/runtime/context'
 import { createDocument, withContent, withDocumentContent } from '@/domain/document'
 import { adoptLoadedDocument } from '@/composition/documentLoad'
 import { projectKernelSaveView } from '@/composition/saveProjection'
+import { kernelRenderViewFromFace } from '@/composition/kernelRenderView'
 import { assembleKernelDocument } from '@/composition/kernelAssembly'
 import { projectGridCells } from '@/composition/kernelProjection'
 import { blockPaletteEntryKey, type BlockPaletteEntry } from '@/domain/blockGeometry'
@@ -100,13 +101,12 @@ function fixtureIt(name: FixtureName, title: string, fn: () => void | Promise<vo
 }
 
 /** 装载一份真实夹具（**生产口径**：`adoptLoadedDocument` + `plainRootOf(raw)`）。 */
-async function loaded(name: FixtureName): Promise<{
+async function loaded(name: FixtureName, raw = rawOf(name)): Promise<{
   session: KernelSession
   legacy: { serialize: () => Plain }
   raw: Plain
   plainRoot: Plain
 }> {
-  const raw = rawOf(name)
   const parsed = await productionParsers().detectAndParse(raw)
   // ⚠️ `=== null` 判据不够：初版漏了 `await` 时 `parsed` 是 Promise，
   // `parsed.document` 是 `undefined` ⇒ 守卫**没拦住**，缺陷以
@@ -1094,6 +1094,62 @@ describe('⑧ D9：调色板命名空间回真实值', () => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 describe('⑨ D10：多方块元素级扩展键保真（保存一次不再丢）', () => {
+  it('参考 structure 只随多方块存盘，切换渲染帧时不按当前调色板重解参考网格', async () => {
+    const raw = plainRootOf(rawOf('multiblock-tier-only'))!
+    const reference = { geometryPhase: 'baked', cellGrid: [[[1]]] }
+    const frames = (raw.frames as Plain[]).map((f, i) => i === 1 ? { ...f, structure: reference } : f)
+    const input = { ...raw, frames }
+    const { document } = await productionParsers().detectAndParse(input)
+    if (!document) throw new Error('多方块夹具解析失败')
+    const host = makeAdoptedKernelReadHost(document, input)
+    try {
+      const face = host.ctx.kernelRenderViewInputs()
+      if (!face?.multiblockDeclaration) throw new Error('多方块装配失败')
+      for (const frameIndex of [0, 1, 2, 0]) {
+        const { doc } = kernelRenderViewFromFace({ ...face, frameIndex })
+        if (!doc) throw new Error('渲染投影失败')
+        expect(doc.frames[0]!.grid!.count()).toBe(3)
+        expect(doc.frames[frameIndex]!.grid!.count()).toBe(3)
+        if (frameIndex !== 1) expect(doc.frames[1]!.grid).toBeNull()
+      }
+      const saved = host.ctx.plainForSave().plain
+      expect((saved!.frames as Plain[])[1]!.structure).toEqual({ geometryPhase: 'baked', cellGrid: [[[1]]] })
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('多方块连续两次装载与保存都保留帧扩展，生产文件不写帧级取证网格', async () => {
+    const name = 'multiblock-tier-only'
+    const raw = plainRootOf(rawOf(name))!
+    const structure = {
+      geometryPhase: 'baked', cellGrid: [[[2]]], extraKey: 'preserve',
+      blockPalette: ['air', 'minecraft:diamond_block', 'minecraft:stone'].map(registryId => ({ registryId, meta: 0 })),
+    }
+    const expected = structuredClone(structure)
+    const frames = (raw.frames as Plain[]).map((f, i) => i === 0
+      ? { ...f, structure, sourceNote: 'sample', cellGrid: [[[1]]] }
+      : f)
+    let input: Plain = { ...raw, frames }
+    for (let pass = 0; pass < 2; pass++) {
+      const { session } = await loaded(name, input)
+      try {
+        const saved = projectKernelSaveView(session)
+        if (!saved.ok) throw new Error('保存投影失败')
+        input = saved.plain as Plain
+        const result = input.frames as Plain[]
+        expect(result[0]?.structure).toEqual(expected)
+        expect(result[0]?.sourceNote).toBe('sample')
+        expect(result[0]).not.toHaveProperty('cellGrid')
+        expect(result[0]).not.toHaveProperty('raw')
+        expect(result[1]).not.toHaveProperty('structure')
+        expect(input).not.toHaveProperty('cellGrid')
+      } finally {
+        session.dispose()
+      }
+    }
+  })
+
   /** 类型化**有名字段**（其余键都是"只活在源节点里"的扩展键）。 */
   const NAMED = {
     variants: ['key', 'totalTier', 'values', 'runstate'],

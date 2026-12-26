@@ -1,7 +1,7 @@
 import type { OperatorType } from '@/operators/operatorType'
 import { OP_RESULT } from '@/operators/operatorType'
-import { buildEnvelopePackage } from '@/pure/envelope'
-import { isWikiApiAvailable, previewUploadPlan } from '@/wiki/mwApiAdapter'
+import { isWikiApiAvailable } from '@/wiki/mwApiAdapter'
+import { setWikiPreviewError, WIKI_PREVIEW_STALE } from '@/runtime/wikiUi'
 import { CAPABILITY } from '@/composition/modules'
 import { POLL_REASON } from '@/operators/availability'
 import {
@@ -11,9 +11,8 @@ import {
 } from '@/wiki/wikiEditSummary'
 import { hasWikiRemoteChanges, wikiRemoteDirtyOf } from '@/wiki/wikiRemoteDirty'
 import { buildWikiEmbedWikitext } from '@/wiki/wikiEmbedTemplate'
-import { wikiDataPageSource, wikiLocatorForBase } from '@/workbench/document/sources/wikiDataPageSource'
+import { planWikiSave, wikiDataPageSource, wikiLocatorForBase } from '@/workbench/document/sources/wikiDataPageSource'
 import { normalizeBase } from '@/util/wikiStructureData'
-import { displayNameFromLocator as locDisplay } from '@/wiki/wikiUrls'
 import { beginDocumentSave, completeDocumentSave } from '@/workbench/document/pipeline'
 import { applyDocumentBinding } from '@/workbench/document/binding'
 import { pushRecentStructure } from '@/wiki/wikiRecentStructures'
@@ -69,8 +68,9 @@ export const WikiSaveConfirmOperator: OperatorType = {
 
   invoke(ctx) {
     const binding = ctx.getDocumentBinding().value
-    // 一次取产物：全量差集与摘要 / envelope 共用同一份快照（不重复求 `plainForSave`）。
+    // 全量差集、摘要和预检使用同一份快照；预检完成和确认提交时再核对内容是否变化。
     const plain = ctx.plainForSave().plain
+    if (!plain || !ctx.hasLoadedDocument() || binding.sourceId !== 'wiki-data') return OP_RESULT.CANCELLED
     if (!hasWikiRemoteChanges(binding.saveBaseline, plain)) {
       ctx.log.warn('Wiki 保存', '没有可保存的变更')
       return OP_RESULT.CANCELLED
@@ -78,22 +78,30 @@ export const WikiSaveConfirmOperator: OperatorType = {
     // 摘要只覆盖可摘要字段：cellGrid-only 等差异时 draft 为 null，但保存必须照常
     // 打开确认并给出**通用**摘要（不能 poll 放行、invoke 又拒绝）。
     const draft = buildWikiEditSummaryDraft(binding.saveBaseline, plain)
-      // 存在性走内核读面；产物 plain 只有一条路（`plainForSave`）——
-    // 旧行的 `?? doc.serialize()` 兜底**本来就被该读面内含**（它就是那条回落），
-    // 故删掉重复的第二份回落（不是能力回退）。
-    if (!ctx.hasLoadedDocument()) return OP_RESULT.CANCELLED
-    const base = locDisplay(binding.locator)
-      // 产物改由**内核投影**给出。
-    const envelope = buildEnvelopePackage((plain ?? {}) as never)
-    const plan = previewUploadPlan(base, envelope)
     const ui = ctx.wm.chrome.wikiUi
     if (ui) {
+      // invoke 必须同步打开模态。异步预检只能更新本次弹窗，不能重开已关闭的弹窗。
       ui.saveConfirm.value = {
         defaultSummary: draft?.defaultSummary ?? WIKI_GENERIC_CONTENT_EDIT_SUMMARY,
-        planPartCount: plan.partCount,
-        planMode: plan.mode,
+        planPartCount: 0,
+        planMode: null,
+        isCurrent: () => ctx.getDocumentBinding().value === binding &&
+          !hasWikiRemoteChanges(plain, ctx.plainForSave().plain),
       }
+      const state = ui.saveConfirm.value
       ui.modal.value = 'save-confirm'
+      const active = () => ui.modal.value === 'save-confirm' && ui.saveConfirm.value === state
+      void planWikiSave(binding, plain, { dryRun: true }).then(({ plan }) => {
+        if (!active()) return
+        if (!state.isCurrent()) {
+          state.error = WIKI_PREVIEW_STALE
+          return
+        }
+        state.planPartCount = plan.partCount
+        state.planMode = plan.mode
+      }).catch(err => {
+        if (active()) setWikiPreviewError(state, err)
+      })
     }
     return OP_RESULT.FINISHED
   },
@@ -133,7 +141,8 @@ export const WikiSaveAsOperator: OperatorType = {
       }, 'wiki')
       throw err
     }
-    completeDocumentSave(ctx, ticket, { kind: 'committed', revisionId: result.revisionId }, 'wiki')
+    const applied = completeDocumentSave(ctx, ticket, { kind: 'committed', revisionId: result.revisionId }, 'wiki')
+    if (!applied) return
     applyDocumentBinding(ctx.getDocumentBinding(), {
       sourceId: 'wiki-data',
       locator: wikiLocatorForBase(name),

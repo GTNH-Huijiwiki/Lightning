@@ -9,6 +9,34 @@ import com.google.gson.*;
 
 public class NbtTagSerializer implements JsonSerializer<NBTBase> {
 
+    /** {@code NBTTagList.tagList}（SRG {@code field_74747_a}）静态缓存句柄，兼容混淆生产环境。 */
+    private static final Field TAG_LIST_FIELD = resolveTagListField();
+
+    private static Field resolveTagListField() {
+        for (String name : new String[] { "field_74747_a", "tagList" }) {
+            try {
+                Field f = NBTTagList.class.getDeclaredField(name);
+                f.setAccessible(true);
+                return f;
+            } catch (Throwable ignored) {
+                // 尝试下一个候选名
+            }
+        }
+        return null;
+    }
+
+    private static List<?> readTagList(NBTTagList list) {
+        if (TAG_LIST_FIELD == null) {
+            return null;
+        }
+        try {
+            Object v = TAG_LIST_FIELD.get(list);
+            return v instanceof List ? (List<?>) v : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     @Override
     public JsonElement serialize(NBTBase src, java.lang.reflect.Type typeOfSrc, JsonSerializationContext context) {
         if (src == null) return JsonNull.INSTANCE;
@@ -38,13 +66,14 @@ public class NbtTagSerializer implements JsonSerializer<NBTBase> {
             case 9: { // TAG_List
                 JsonArray arr = new JsonArray();
                 NBTTagList list = (NBTTagList) src;
-                for (int i = 0; i < list.tagCount(); i++) {
-                    try {
-                        Field f = NBTTagList.class.getDeclaredField("tagList");
-                        f.setAccessible(true);
-                        List<NBTBase> tags = (List<NBTBase>) f.get(list);
-                        arr.add(context.serialize(tags.get(i)));
-                    } catch (Exception e) {
+                List<?> tags = readTagList(list);
+                if (tags != null) {
+                    for (int i = 0; i < tags.size(); i++) {
+                        Object elem = tags.get(i);
+                        arr.add(context.serialize(elem instanceof NBTBase ? (NBTBase) elem : null));
+                    }
+                } else {
+                    for (int i = 0; i < list.tagCount(); i++) {
                         arr.add(context.serialize(list.getCompoundTagAt(i)));
                     }
                 }

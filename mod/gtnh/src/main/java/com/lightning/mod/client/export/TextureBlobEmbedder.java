@@ -4,12 +4,16 @@ import java.awt.image.BufferedImage;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.IntBuffer;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Consumer;
 
 import javax.imageio.ImageIO;
 
@@ -74,43 +78,49 @@ public final class TextureBlobEmbedder {
 
         JsonArray blobs = new JsonArray();
         Map<String, Integer> shaToIndex = new HashMap<>();
+        // GTNH 单张图集可达 256 MiB。只保留当前图集，连续读取同一图集的 sprite 时复用像素。
+        GpuAtlasCache gpuAtlasCache = new GpuAtlasCache();
 
-        for (JsonArray palette : palettes) {
-            for (JsonElement el : palette) {
-                if (!el.isJsonObject()) {
-                    continue;
-                }
-                JsonObject m = el.getAsJsonObject();
-                if (!m.has("locator")) {
-                    throw new IOException("materialPalette 条目缺少 locator");
-                }
-                String locator = m.get("locator")
-                    .getAsString();
-                boolean standalone = m.has("atlas") && m.get("atlas")
-                    .isJsonNull();
-                String atlasStr = "blocks";
-                if (m.has("atlas") && m.get("atlas")
-                    .isJsonPrimitive()) {
-                    atlasStr = m.get("atlas")
+        try {
+            for (JsonArray palette : palettes) {
+                for (JsonElement el : palette) {
+                    if (!el.isJsonObject()) {
+                        continue;
+                    }
+                    JsonObject m = el.getAsJsonObject();
+                    if (!m.has("locator")) {
+                        throw new IOException("materialPalette 条目缺少 locator");
+                    }
+                    String locator = m.get("locator")
                         .getAsString();
-                }
-                TextureMap itemsAtlas = MaterialKeyResolver.getTextureMapItems(mc);
-                TextureMap spriteAtlas = standalone ? blocksAtlas
-                    : ("items".equals(atlasStr) && itemsAtlas != null ? itemsAtlas : blocksAtlas);
+                    boolean standalone = m.has("atlas") && m.get("atlas")
+                        .isJsonNull();
+                    String atlasStr = "blocks";
+                    if (m.has("atlas") && m.get("atlas")
+                        .isJsonPrimitive()) {
+                        atlasStr = m.get("atlas")
+                            .getAsString();
+                    }
+                    TextureMap itemsAtlas = MaterialKeyResolver.getTextureMapItems(mc);
+                    TextureMap spriteAtlas = standalone ? blocksAtlas
+                        : ("items".equals(atlasStr) && itemsAtlas != null ? itemsAtlas : blocksAtlas);
 
-                byte[] png = loadTexturePngBytes(locator, standalone, spriteAtlas, rm);
-                String sha = sha256Hex(png);
-                Integer idx = shaToIndex.get(sha);
-                if (idx == null) {
-                    idx = blobs.size();
-                    shaToIndex.put(sha, idx);
-                    blobs.add(
-                        new JsonPrimitive(
-                            java.util.Base64.getEncoder()
-                                .encodeToString(png)));
+                    byte[] png = loadTexturePngBytes(locator, standalone, spriteAtlas, rm, gpuAtlasCache);
+                    String sha = sha256Hex(png);
+                    Integer idx = shaToIndex.get(sha);
+                    if (idx == null) {
+                        idx = blobs.size();
+                        shaToIndex.put(sha, idx);
+                        blobs.add(
+                            new JsonPrimitive(
+                                java.util.Base64.getEncoder()
+                                    .encodeToString(png)));
+                    }
+                    m.addProperty("textureBlobIndex", idx.intValue());
                 }
-                m.addProperty("textureBlobIndex", idx.intValue());
             }
+        } finally {
+            gpuAtlasCache.clear();
         }
 
         if (blobs.size() == 0) {
@@ -135,7 +145,7 @@ public final class TextureBlobEmbedder {
     }
 
     private static byte[] loadTexturePngBytes(String locator, boolean standalone, TextureMap spriteAtlas,
-        IResourceManager rm) throws Exception {
+        IResourceManager rm, GpuAtlasCache gpuAtlasCache) throws Exception {
         if (locator == null || locator.isEmpty() || "unknown".equals(locator)) {
             return getPlaceholderPngBytes();
         }
@@ -240,7 +250,7 @@ public final class TextureBlobEmbedder {
         if (!standalone && spr != null) {
             try {
                 TextureMap activeAtlas = foundIn != null ? foundIn : spriteAtlas;
-                byte[] gpu = readSpriteFromGpuAtlas(spr, activeAtlas);
+                byte[] gpu = readSpriteFromGpuAtlas(spr, activeAtlas, gpuAtlasCache);
                 if (gpu != null) return gpu;
             } catch (Exception ignored) {}
         }
@@ -350,47 +360,109 @@ public final class TextureBlobEmbedder {
         }
     }
 
-    /** Read sprite pixels from the GPU atlas texture via glGetTexImage. */
-    private static byte[] readSpriteFromGpuAtlas(TextureAtlasSprite spr, TextureMap atlas) {
+    static final class GpuAtlasCache {
+
+        private int texId;
+        private int width;
+        private int height;
+        private IntBuffer pixels;
+
+        boolean contains(int id) {
+            return id > 0 && texId == id;
+        }
+
+        boolean read(int id, int width, int height, Consumer<IntBuffer> readPixels) {
+            long count = (long) width * height;
+            if (width <= 0 || height <= 0 || count > Integer.MAX_VALUE / Integer.BYTES) {
+                return false;
+            }
+            // 回读可能只写入部分像素就失败。先使旧图集失效，成功后再记住新图集。
+            texId = 0;
+            if (pixels == null || pixels.capacity() < count) {
+                // 扩容前先放开旧缓冲的强引用，允许 JVM 在直接内存紧张时回收它。
+                pixels = null;
+                pixels = ByteBuffer.allocateDirect((int) count * Integer.BYTES)
+                    .order(ByteOrder.nativeOrder())
+                    .asIntBuffer();
+            }
+            pixels.clear();
+            pixels.limit((int) count);
+            readPixels.accept(pixels);
+            this.width = width;
+            this.height = height;
+            texId = id;
+            return true;
+        }
+
+        private void clear() {
+            texId = 0;
+            pixels = null;
+        }
+    }
+
+    private static boolean getOrReadGpuAtlas(TextureMap atlas, GpuAtlasCache cache) {
+        if (atlas == null) {
+            return false;
+        }
         int texId = atlas.getGlTextureId();
-        if (texId <= 0) return null;
+        if (texId <= 0) {
+            return false;
+        }
+        if (cache.contains(texId)) {
+            return true;
+        }
         int prevTex = GL11.glGetInteger(GL11.GL_TEXTURE_BINDING_2D);
         GL11.glBindTexture(GL11.GL_TEXTURE_2D, texId);
         try {
             int atlasW = GL11.glGetTexLevelParameteri(GL11.GL_TEXTURE_2D, 0, GL11.GL_TEXTURE_WIDTH);
             int atlasH = GL11.glGetTexLevelParameteri(GL11.GL_TEXTURE_2D, 0, GL11.GL_TEXTURE_HEIGHT);
-            if (atlasW <= 0 || atlasH <= 0) return null;
-            java.nio.IntBuffer buf = java.nio.ByteBuffer.allocateDirect(atlasW * atlasH * 4)
-                .order(java.nio.ByteOrder.nativeOrder())
-                .asIntBuffer();
-            GL11.glGetTexImage(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, buf);
-            int[] full = new int[atlasW * atlasH];
-            buf.get(full);
+            return cache.read(
+                texId,
+                atlasW,
+                atlasH,
+                pixels -> GL11.glGetTexImage(GL11.GL_TEXTURE_2D, 0, GL11.GL_RGBA, GL11.GL_UNSIGNED_BYTE, pixels));
+        } catch (Throwable e) {
+            FMLLog.info("[SDE] GPU atlas readback failed for texId=%d: %s", Integer.valueOf(texId), e.toString());
+            return false;
+        } finally {
+            GL11.glBindTexture(GL11.GL_TEXTURE_2D, prevTex);
+        }
+    }
+
+    /** Read sprite pixels from the GPU atlas texture via cached glGetTexImage snapshot. */
+    private static byte[] readSpriteFromGpuAtlas(TextureAtlasSprite spr, TextureMap atlas, GpuAtlasCache cache) {
+        if (!getOrReadGpuAtlas(atlas, cache)) {
+            return null;
+        }
+        try {
+            int atlasW = cache.width;
+            int atlasH = cache.height;
             // Sprite UV bounds
             int px = Math.max(0, (int) Math.floor(spr.getMinU() * atlasW));
             int py = Math.max(0, (int) Math.floor(spr.getMinV() * atlasH));
             int pw = Math.min(atlasW - px, (int) Math.ceil(spr.getMaxU() * atlasW) - px);
             int ph = Math.min(atlasH - py, (int) Math.ceil(spr.getMaxV() * atlasH) - py);
-            if (pw <= 0 || ph <= 0) return null;
-            int[] sub = new int[pw * ph];
-            for (int row = 0; row < ph; row++) {
-                System.arraycopy(full, (py + row) * atlasW + px, sub, row * pw, pw);
+            if (pw <= 0 || ph <= 0) {
+                return null;
             }
-            // Flip RGBA → ARGB for BufferedImage
-            for (int i = 0; i < sub.length; i++) {
-                int c = sub[i];
-                int a = (c >> 24) & 0xff;
-                int r = (c >> 0) & 0xff;
-                int g = (c >> 8) & 0xff;
-                int b = (c >> 16) & 0xff;
-                sub[i] = (a << 24) | (r << 16) | (g << 8) | b;
+            int[] sub = new int[pw * ph];
+            // 直接按行从 direct IntBuffer 读子块并转 RGBA → ARGB，免去整张图集的 int[] 堆拷贝
+            for (int row = 0; row < ph; row++) {
+                int srcRowBase = (py + row) * atlasW + px;
+                int dstRowBase = row * pw;
+                for (int col = 0; col < pw; col++) {
+                    int c = cache.pixels.get(srcRowBase + col);
+                    int a = (c >> 24) & 0xff;
+                    int r = c & 0xff;
+                    int g = (c >> 8) & 0xff;
+                    int b = (c >> 16) & 0xff;
+                    sub[dstRowBase + col] = (a << 24) | (r << 16) | (g << 8) | b;
+                }
             }
             return rgbaArrayToPng(sub, pw, ph);
         } catch (Exception e) {
             FMLLog.info("[SDE] GPU atlas readback failed for %s: %s", spr.getIconName(), e.toString());
             return null;
-        } finally {
-            GL11.glBindTexture(GL11.GL_TEXTURE_2D, prevTex);
         }
     }
 

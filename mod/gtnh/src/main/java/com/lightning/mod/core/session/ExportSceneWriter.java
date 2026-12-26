@@ -1,10 +1,14 @@
 package com.lightning.mod.core.session;
 
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 
@@ -291,6 +295,141 @@ public final class ExportSceneWriter {
             .getBytes(StandardCharsets.UTF_8);
     }
 
+    /** 保留给本机工作台的内部工作区文件名（无后缀），禁止作为场景导出名覆盖。 */
+    public static final String RESERVED_WORKSPACE_BASE_NAME = "_sde_workspace";
+
+    /** 保留给注册表转储协议的内部握手文件名（无后缀），禁止作为场景导出名覆盖。 */
+    public static final String RESERVED_PENDING_DUMP_BASE_NAME = "pending_dump";
+
+    /**
+     * 唯一导出文件名（无后缀）校验入口：服务端落盘、会话设置、客户端烘焙与工作台读取共用同一口径。
+     *
+     * <p>
+     * 拒绝空白、首尾空白、尾随点号（否则拼 {@code .json} 后变成 {@code ..json}，且 Windows 不允许尾随点号）、
+     * {@code ..}、路径分隔符、冒号、控制字符以及内部保留名（{@code _sde_workspace} / {@code pending_dump}）。
+     * 允许中文等合法 UTF-8 字符与中间单点（如 {@code v1.0}）。
+     *
+     * @param baseNameNoExt 文件名（不含 {@code .json} 后缀与目录段）
+     * @return 原文件名
+     * @throws IllegalArgumentException 文件名非法或命中内部保留名
+     */
+    public static String requireSafeBaseName(String baseNameNoExt) {
+        if (baseNameNoExt == null || baseNameNoExt.trim()
+            .isEmpty()) {
+            throw new IllegalArgumentException("输出文件名不能为空");
+        }
+        if (!baseNameNoExt.equals(baseNameNoExt.trim())) {
+            throw new IllegalArgumentException("非法输出文件名（禁止首尾空白）: " + baseNameNoExt);
+        }
+        if (".".equals(baseNameNoExt) || "..".equals(baseNameNoExt) || baseNameNoExt.contains("..")) {
+            throw new IllegalArgumentException("非法输出文件名（禁止 ..）: " + baseNameNoExt);
+        }
+        if (baseNameNoExt.endsWith(".")) {
+            throw new IllegalArgumentException("非法输出文件名（禁止以 '.' 结尾）: " + baseNameNoExt);
+        }
+        for (int i = 0; i < baseNameNoExt.length(); i++) {
+            char c = baseNameNoExt.charAt(i);
+            if (c == '/' || c == '\\' || c == ':' || c == '\0' || c < 0x20 || c == 0x7F) {
+                throw new IllegalArgumentException("非法输出文件名（禁止路径分隔符、冒号或控制字符）: " + baseNameNoExt);
+            }
+        }
+        String lower = baseNameNoExt.toLowerCase(Locale.ROOT);
+        if (RESERVED_WORKSPACE_BASE_NAME.equals(lower) || RESERVED_PENDING_DUMP_BASE_NAME.equals(lower)) {
+            throw new IllegalArgumentException("非法输出文件名（保留内部文件名）: " + baseNameNoExt);
+        }
+        return baseNameNoExt;
+    }
+
+    /** 兼容别名：等价于 {@link #requireSafeBaseName(String)}。 */
+    public static String requireSafeFileName(String name) {
+        return requireSafeBaseName(name);
+    }
+
+    /** 由无后缀名称生成并校验最终 {@code .json} 导出文件名（服务端与客户端唯一同源入口）。 */
+    public static String safeExportJsonFileName(String baseNameNoExt) {
+        return requireSafeBaseName(baseNameNoExt) + ".json";
+    }
+
+    /**
+     * 校验完整导出文件名（含 {@code .json} 后缀）：去后缀后走 {@link #requireSafeBaseName(String)}，
+     * 保证服务端接受的任意名称在客户端烘焙与工作台读取侧必定通过。
+     */
+    public static String requireSafeExportJsonFileName(String fileName) {
+        if (fileName == null || !fileName.endsWith(".json")) {
+            throw new IllegalArgumentException("非法导出文件名（必须以 .json 结尾）: " + fileName);
+        }
+        String stem = fileName.substring(0, fileName.length() - ".json".length());
+        requireSafeBaseName(stem);
+        return fileName;
+    }
+
+    /**
+     * 在目录边界内以同目录临时文件原子写入 {@code .json} 文件，并拒绝写入已存在的符号链接目标。
+     */
+    public static File writeJsonFile(File outDir, String jsonFileName, byte[] bytes) throws IOException {
+        if (outDir == null) {
+            throw new IOException("产物目录为 null");
+        }
+        String safeFileName = requireSafeExportJsonFileName(jsonFileName);
+        Path baseDir = outDir.toPath()
+            .toAbsolutePath()
+            .normalize();
+        Files.createDirectories(baseDir);
+        Path realBase = baseDir.toRealPath();
+        Path target = realBase.resolve(safeFileName)
+            .normalize();
+        if (!target.startsWith(realBase) || !realBase.equals(target.getParent())) {
+            throw new IOException("目标路径越出产物目录: " + safeFileName);
+        }
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS) && Files.isSymbolicLink(target)) {
+            throw new IOException("拒绝写入符号链接目标: " + safeFileName);
+        }
+        Path tmp = Files.createTempFile(realBase, ".sde-export-", ".tmp");
+        boolean moved = false;
+        try {
+            Files.write(tmp, bytes == null ? new byte[0] : bytes);
+            if (Files.exists(target, LinkOption.NOFOLLOW_LINKS) && Files.isSymbolicLink(target)) {
+                throw new IOException("拒绝覆盖符号链接目标: " + safeFileName);
+            }
+            try {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+            moved = true;
+        } finally {
+            if (!moved) {
+                try {
+                    Files.deleteIfExists(tmp);
+                } catch (IOException ignored) {
+                    // 尽力清理临时文件
+                }
+            }
+        }
+        return target.toFile();
+    }
+
+    /**
+     * 两段导出终态落盘实现：先在内存中完成 Plain/Envelope 序列化与 Envelope 体积上限校验，
+     * 通过后再以同目录临时文件原子替换目标文件（并拒绝写入符号链接），避免编码超限或异常破坏同名旧成品。
+     */
+    public static File writeBakedExportFile(File exportDir, String fileName, JsonObject bakedRoot, boolean writeRaw,
+        int maxEnvelopeBodyBytes) throws IOException {
+        if (bakedRoot == null) {
+            throw new IllegalArgumentException("bakedRoot 不能为 null");
+        }
+        String safeFileName = requireSafeExportJsonFileName(fileName);
+        String serialized;
+        if (writeRaw) {
+            bakedRoot.addProperty("documentFormat", "Plain");
+            serialized = GSON.toJson(bakedRoot);
+        } else {
+            JsonObject envelope = SceneEnvelopeBuilder.toEnvelope(bakedRoot, maxEnvelopeBodyBytes);
+            serialized = COMPACT.toJson(envelope);
+        }
+        return writeJsonFile(exportDir, safeFileName, serialized.getBytes(StandardCharsets.UTF_8));
+    }
+
     /**
      * 写盘（不登记；登记是 cp 侧 {@code ArtifactStore} 的职责）。
      *
@@ -301,32 +440,13 @@ public final class ExportSceneWriter {
      * @throws IOException 目录创建或写入失败
      */
     public static File writeTo(File outDir, String fileNameNoExt, byte[] bytes) throws IOException {
-        if (outDir == null) {
-            throw new IOException("产物目录为 null");
-        }
-        if (!outDir.exists() && !outDir.mkdirs()) {
-            throw new IOException("无法创建目录: " + outDir.getAbsolutePath());
-        }
-        File out = new File(outDir, fileNameNoExt + ".json");
-        try (FileOutputStream fos = new FileOutputStream(out)) {
-            fos.write(bytes == null ? new byte[0] : bytes);
-        }
-        return out;
+        return writeJsonFile(outDir, safeExportJsonFileName(fileNameNoExt), bytes);
     }
 
     /** 写 UTF-8 文本（既有 {@code ExportSession.writeUtf8} 的同口径实现）。 */
     public static File writeTextTo(File outDir, String fileNameNoExt, String text) throws IOException {
-        if (outDir == null) {
-            throw new IOException("产物目录为 null");
-        }
-        if (!outDir.exists() && !outDir.mkdirs()) {
-            throw new IOException("无法创建目录: " + outDir.getAbsolutePath());
-        }
-        File out = new File(outDir, fileNameNoExt + ".json");
-        try (OutputStreamWriter w = new OutputStreamWriter(new FileOutputStream(out), StandardCharsets.UTF_8)) {
-            w.write(text == null ? "" : text);
-        }
-        return out;
+        byte[] utf8 = (text == null ? "" : text).getBytes(StandardCharsets.UTF_8);
+        return writeJsonFile(outDir, safeExportJsonFileName(fileNameNoExt), utf8);
     }
 
     /**

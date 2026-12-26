@@ -525,6 +525,7 @@ export interface MultiblockProjectionFace {
     readonly rules: readonly (string | Readonly<{ id: string; order?: number }>)[]
     readonly label?: string
     readonly durationMs?: number
+    readonly extensions?: Readonly<Record<string, unknown>>
   }[]
   /** 契约/payload 的 `schemaVersion`（`null` = 文件未声明）。 */
   readonly schemaVersion: number | null
@@ -735,6 +736,12 @@ function withExtensionKeys(
   void nested
   return Object.freeze({ ...rest, ...typed })
 }
+
+// 多方块帧由声明重建。扩展节点（包括旧文件里的局部 structure）只供保存，
+// 不参与装配。契约 §5.3 规定生产文件省略帧级取证网格。
+const SCENE_FIELDS = new Set([
+  'index', 'label', 'durationMs', 'variant', 'runstate', 'stepIndex', 'rules', 'cellGrid', 'ops', 'raw',
+])
 
 /**
  * 旧 `meta` 里**已知**的键（其余进保真记录 + 诊断）。
@@ -1855,6 +1862,7 @@ export function assembleKernelDocument(input: AssemblyInput): Result<AssembledDo
                 rules: readonly (string | Readonly<{ id: string; order?: number }>)[]
                 label?: string
                 durationMs?: number
+                extensions?: Readonly<Record<string, unknown>>
               } = {
                 index: f.index,
                 variant: f.variant,
@@ -1864,6 +1872,8 @@ export function assembleKernelDocument(input: AssemblyInput): Result<AssembledDo
               }
               if (f.label !== undefined) frame.label = f.label
               if (f.durationMs !== undefined) frame.durationMs = f.durationMs
+              const extra = Object.entries(f.raw).filter(([key]) => !SCENE_FIELDS.has(key))
+              if (extra.length) frame.extensions = Object.freeze(Object.fromEntries(extra))
               return Object.freeze(frame)
             }),
             schemaVersion: typeof doc.multiblock?.schemaVersion === 'number' ? doc.multiblock.schemaVersion : null,

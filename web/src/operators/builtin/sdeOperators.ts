@@ -100,6 +100,8 @@ export const SDELoadWorkspaceOperator: OperatorType = {
   },
 }
 
+const SDE_WORKSPACE_MAX_BYTES = 32 * 1024 * 1024
+
 export const SDEPushOperator: OperatorType = {
   id: 'OPERATOR_SDE_PUSH',
   label: '推送到 SDE',
@@ -111,10 +113,17 @@ export const SDEPushOperator: OperatorType = {
 
   async exec(ctx, _props) {
     if (!ctx.getConnection().apiBase || !ctx.hasLoadedDocument()) return
+    const plain = ctx.plainForSave().plain as Record<string, unknown>
+    const payloadBytes = new TextEncoder().encode(JSON.stringify(plain)).byteLength
+    if (payloadBytes > SDE_WORKSPACE_MAX_BYTES) {
+      throw new Error(
+        `Plain 场景体积（${payloadBytes} 字节）超过本机 SDE 工作区推送上限（${SDE_WORKSPACE_MAX_BYTES} 字节），请改用本地导出或拆分场景。`,
+      )
+    }
     await sdePutWorkspaceDocument(
       ctx.getConnection().apiBase,
       ctx.getConnection().token,
-      ctx.plainForSave().plain as Record<string, unknown>,
+      plain,
     )
   },
 }

@@ -38,7 +38,7 @@ public class CaptureEnvironmentRegistryTest {
 
     @After
     public void tearDown() {
-        CaptureEnvironmentRegistry.resetCacheForTesting();
+        CaptureEnvironmentRegistry.resetProbesForTesting();
     }
 
     @Test
@@ -74,6 +74,58 @@ public class CaptureEnvironmentRegistryTest {
         CaptureEnvironment fourth = CaptureEnvironmentRegistry
             .snapshot(CaptureProbeContext.forTesting(TEST_SESSION), true);
         assertEquals("显式诊断请求无视缓存", 3L, fourth.generation());
+    }
+
+    @Test
+    public void snapshotCachedWithoutGlRefreshesOnceWhenGlBecomesAvailable() {
+        final int[] invocations = new int[1];
+        CaptureEnvironmentRegistry.setProbesForTesting(new CaptureEnvironmentProbe() {
+
+            @Override
+            public int priority() {
+                return 100;
+            }
+
+            @Override
+            public boolean applies(CaptureProbeContext ctx) {
+                return ctx != null;
+            }
+
+            @Override
+            public void probe(CaptureProbeContext ctx, CaptureEnvironmentFacts out) {
+                invocations[0]++;
+                out.setCapability(
+                    Fact.TESSELLATOR_VERTICES,
+                    ctx.glContextAvailable() ? Capability.CAN_CAPTURE : Capability.UNKNOWN);
+            }
+        });
+
+        CaptureEnvironment menu1 = CaptureEnvironmentRegistry
+            .snapshot(CaptureProbeContext.forTesting(1L, false), false);
+        assertEquals(1L, menu1.generation());
+        assertEquals(Capability.UNKNOWN, menu1.tessellatorVertices());
+        assertEquals(1, invocations[0]);
+
+        CaptureEnvironment menu2 = CaptureEnvironmentRegistry
+            .snapshot(CaptureProbeContext.forTesting(2L, false), false);
+        assertTrue("同为无 GL 上下文时应复用主菜单快照", menu1 == menu2);
+        assertEquals(1, invocations[0]);
+
+        CaptureEnvironment inWorld1 = CaptureEnvironmentRegistry
+            .snapshot(CaptureProbeContext.forTesting(3L, true), false);
+        assertEquals("进入世界获得 GL 后必须自动刷新缓存而非沿用主菜单 UNKNOWN", 2L, inWorld1.generation());
+        assertEquals(Capability.CAN_CAPTURE, inWorld1.tessellatorVertices());
+        assertEquals(2, invocations[0]);
+
+        CaptureEnvironment inWorld2 = CaptureEnvironmentRegistry
+            .snapshot(CaptureProbeContext.forTesting(4L, true), false);
+        assertTrue("GL 可用快照应继续缓存复用", inWorld1 == inWorld2);
+        assertEquals(2, invocations[0]);
+
+        CaptureEnvironment backToMenu = CaptureEnvironmentRegistry
+            .snapshot(CaptureProbeContext.forTesting(5L, false), false);
+        assertTrue("已有 GL 快照时不应被后续无 GL 调用降级覆盖", inWorld1 == backToMenu);
+        assertEquals(2, invocations[0]);
     }
 
     @Test

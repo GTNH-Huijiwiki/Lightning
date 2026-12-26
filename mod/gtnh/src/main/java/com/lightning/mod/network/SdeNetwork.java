@@ -81,9 +81,17 @@ public final class SdeNetwork {
      */
     public static void sendEnrichExportedScene(EntityPlayerMP player, String fileName, byte[] utf8Json,
         boolean writeRaw) {
+        sendEnrichExportedScene(player, 0L, fileName, utf8Json, writeRaw);
+    }
+
+    /**
+     * 将场景 JSON 全文及显式导出任务 ID 发给执行导出的玩家，由客户端烘焙落盘后按 {@code exportId} 精确结算。
+     */
+    public static void sendEnrichExportedScene(EntityPlayerMP player, long exportId, String fileName, byte[] utf8Json,
+        boolean writeRaw) {
         if (channel == null || fileName == null || fileName.isEmpty() || utf8Json == null || utf8Json.length == 0) {
             return;
         }
-        channel.sendTo(new PacketEnrichExportedScene(fileName, utf8Json, writeRaw), player);
+        channel.sendTo(new PacketEnrichExportedScene(exportId, fileName, utf8Json, writeRaw), player);
     }
 }

@@ -17,11 +17,18 @@ public final class SceneEnvelopeBuilder {
 
     public static final String PAYLOAD_ENCODING = "gzip+base64";
 
+    /** 与 Web 解码端对齐的 Envelope 未压缩正文 UTF-8 字节上限（128 MiB）。 */
+    public static final int MAX_ENVELOPE_BODY_BYTES = 128 * 1024 * 1024;
+
     private static final Gson COMPACT_GSON = new Gson();
 
     private SceneEnvelopeBuilder() {}
 
     public static JsonObject toEnvelope(JsonObject rawFinal) {
+        return toEnvelope(rawFinal, MAX_ENVELOPE_BODY_BYTES);
+    }
+
+    public static JsonObject toEnvelope(JsonObject rawFinal, int maxBodyBytes) {
         JsonObject meta = new JsonObject();
         JsonObject inner = new JsonObject();
         if (rawFinal.has("frames") && rawFinal.get("frames")
@@ -98,6 +105,13 @@ public final class SceneEnvelopeBuilder {
         }
         byte[] utf8 = COMPACT_GSON.toJson(inner)
             .getBytes(StandardCharsets.UTF_8);
+        if (maxBodyBytes > 0 && utf8.length > maxBodyBytes) {
+            throw new IllegalArgumentException(
+                "Envelope 正文未压缩体积（" + utf8.length
+                    + " 字节）超过可读上限（"
+                    + maxBodyBytes
+                    + " 字节），请改用 /sde export raw 导出 Plain JSON 或拆分结构");
+        }
         ByteArrayOutputStream bos = new ByteArrayOutputStream(Math.min(utf8.length + 32, 1024 * 1024));
         try (GZIPOutputStream gzip = new GZIPOutputStream(bos)) {
             gzip.write(utf8);

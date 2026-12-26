@@ -1,4 +1,4 @@
-# Stage StructureWorkbench artifacts for the wiki upload script (wiki.py push).
+﻿# Stage StructureWorkbench artifacts for the wiki upload script (wiki.py push).
 # Wiki names match 零件定义:StructureWorkbench (launcher .js + bundle .bundle.js + .css).
 #
 #   cd web
@@ -9,12 +9,12 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $web = Join-Path $root 'web'
 $dist = Join-Path $web 'dist-wiki-workbench'
-$bundled = Join-Path $dist 'bundled'
+$site = Join-Path $dist 'site'
 $push = Join-Path $dist 'push'
 
 $launcher = Join-Path $root 'scripts\huiji\StructureWorkbench.js'
-$bundle = Join-Path $bundled 'StructureWorkbench.bundle.js'
-$css = Join-Path $bundled 'StructureWorkbench.css'
+$bundle = Join-Path $site 'StructureWorkbench.bundle.js'
+$css = Join-Path $site 'StructureWorkbench.css'
 
 foreach ($p in @($launcher, $bundle, $css)) {
   if (-not (Test-Path $p)) {

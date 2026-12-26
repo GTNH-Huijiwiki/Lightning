@@ -15,6 +15,7 @@ import com.lightning.mod.client.controlplane.mc.ControlPlaneBootstrap;
 import com.lightning.mod.client.controlplane.mc.ControlPlaneRuntime;
 import com.lightning.mod.client.controlplane.mc.CpLog;
 import com.lightning.mod.core.export.RegistryDumpDelivery;
+import com.lightning.mod.core.session.SceneExportTracker;
 
 /**
  * 命令通道产物的<b>延迟登记</b>队列（单一归属）。
@@ -24,10 +25,9 @@ import com.lightning.mod.core.export.RegistryDumpDelivery;
  * 命令通道的两类产物都不是「命令返回时就已经最终」的，而 {@code cmd.exec} 是<b>同步动作</b>：
  *
  * <ol>
- * <li><b>场景文件是两段写的</b>：{@code /sde export} 在<b>服务端线程</b>先写一份
- * {@code geometryPhase=scan} 的中间态，再把字节经网络包投给客户端；客户端在<b>下一个 tick</b>
- * 经 {@code MeshCaptureService.enrichAndWriteClientExport} <b>覆盖写同名文件</b>为
- * {@code baked} + Envelope。命令返回时磁盘上还是那份 scan 中间态——此刻登记，登记的是<b>半成品</b>。</li>
+ * <li><b>场景文件由客户端写入</b>：{@code /sde export} 在服务端线程将内存中的扫描数据投给客户端，
+ * 客户端在后续 tick 经 {@code MeshCaptureService.enrichAndWriteClientExport} 烘焙、写入并回报路径。
+ * 命令返回时同名文件可能仍是旧成品。</li>
  * <li><b>注册表是客户端 tick 写的</b>：{@code /sde dump} 只写握手/投递单，三份注册表由客户端 tick
  * 消费后写出。命令返回时它们<b>还不存在</b>。</li>
  * </ol>
@@ -46,7 +46,8 @@ import com.lightning.mod.core.export.RegistryDumpDelivery;
  *
  * <p>
  * <b>登记的是最终字节</b>：{@code ready()} 的判据就是「这份文件已经是最终形态」——
- * 场景文件要求能被解析为 {@code documentFormat=Envelope}（客户端 enrich 的产物形态），
+ * 按任务 ID 追踪的场景文件在写入成功回调时读取一次，后续只检查和登记该份快照，避免同名文件被再次替换。
+ * 场景文件要求能被解析为 {@code documentFormat=Envelope} 或明文，
  * 注册表要求投递单已被消费且三份文件都在。超时则<b>如实登记当时的字节</b>并附
  * {@code phase} 说明（不静默成功、不假装是终态）。
  *
@@ -90,35 +91,86 @@ public final class CommandArtifactRegistrar {
          */
         public abstract byte[] bytes();
 
+        /** 是否已明确失败（如客户端烘焙/超限失败，应立即中止登记且不得将残留旧文件登记为新产物）。 */
+        public boolean failed() {
+            return false;
+        }
+
+        /** 失败原因（仅 {@link #failed()} 为真时非空）。 */
+        public String failureReason() {
+            return null;
+        }
+
         /** 登记完成后的补充说明（如「超时登记了 scan 中间态」）。 */
         public String phaseNote() {
             return null;
         }
     }
 
-    /** 场景文件待登记项：等客户端 enrich 把它覆盖成 Envelope。 */
+    /** 场景文件待登记项：等客户端 enrich 原子落盘为终态（关联导出追踪记录时绝不把同名旧文件误判为新产物）。 */
     public static final class SceneFile extends Pending {
 
-        private final File src;
+        private final File legacyFile;
+        private final SceneExportTracker.Record exportRecord;
+        private byte[] snapshot;
 
         /**
-         * @param src           服务端写出的绝对路径（命令回报里给的那个）
+         * @param src           最终目标文件路径
          * @param runId         发起方 run
          * @param relPath       run 目录内相对路径
          * @param deadlineTicks 截止 tick
          */
         public SceneFile(File src, String runId, String relPath, int deadlineTicks) {
+            this(src, runId, relPath, deadlineTicks, null);
+        }
+
+        /**
+         * @param src 仅旧版回报提供路径，关联追踪记录时可为 null
+         * @param exportRecord 本次导出追踪记录。关联后只读取成功回调给出的客户端路径。
+         */
+        public SceneFile(File src, String runId, String relPath, int deadlineTicks,
+            SceneExportTracker.Record exportRecord) {
             super(runId, relPath, "cmd-scene-file", deadlineTicks);
-            this.src = src;
+            this.legacyFile = src;
+            this.exportRecord = exportRecord;
+            if (exportRecord != null) {
+                // markSucceeded 与写入在同一客户端 tick 中，下一次同名写入可能早于 pump。
+                exportRecord.onWritten(file -> snapshot = read(file));
+            }
+        }
+
+        long exportId() {
+            return exportRecord == null ? 0L : exportRecord.id();
         }
 
         @Override
         public String describe() {
-            return "场景文件 " + src.getName();
+            return "场景文件 " + (exportRecord == null ? legacyFile.getName() : exportRecord.fileName());
+        }
+
+        @Override
+        public boolean failed() {
+            if (exportRecord == null) {
+                return false;
+            }
+            SceneExportTracker.State state = exportRecord.state();
+            return state == SceneExportTracker.State.FAILED
+                || (state == SceneExportTracker.State.SUCCEEDED && snapshot == null);
+        }
+
+        @Override
+        public String failureReason() {
+            if (exportRecord != null && exportRecord.state() == SceneExportTracker.State.SUCCEEDED && snapshot == null) {
+                return "未取得任务 " + exportRecord.id() + " 写入时的文件内容，不能重读可能已被替换的路径";
+            }
+            return exportRecord != null ? exportRecord.error() : null;
         }
 
         @Override
         public boolean ready() {
+            if (exportRecord != null && exportRecord.state() != SceneExportTracker.State.SUCCEEDED) {
+                return false;
+            }
             byte[] b = bytes();
             if (b == null) {
                 return false;
@@ -138,11 +190,18 @@ public final class CommandArtifactRegistrar {
 
         @Override
         public byte[] bytes() {
+            if (exportRecord != null) {
+                return exportRecord.state() == SceneExportTracker.State.SUCCEEDED ? snapshot : null;
+            }
+            return read(legacyFile);
+        }
+
+        private static byte[] read(File target) {
             try {
-                if (!src.isFile()) {
+                if (target == null || !target.isFile()) {
                     return null;
                 }
-                return Files.readAllBytes(src.toPath());
+                return Files.readAllBytes(target.toPath());
             } catch (Exception e) {
                 return null;
             }
@@ -150,6 +209,14 @@ public final class CommandArtifactRegistrar {
 
         @Override
         public String phaseNote() {
+            if (exportRecord != null) {
+                if (exportRecord.state() == SceneExportTracker.State.FAILED) {
+                    return "客户端导出失败（旧文件已保留，未登记）: " + exportRecord.error();
+                }
+                if (exportRecord.state() == SceneExportTracker.State.PENDING) {
+                    return "超时未完成：客户端烘焙导出未在 " + deadlineTicks + " tick 内完成（未登记同名旧文件）";
+                }
+            }
             byte[] b = bytes();
             if (b == null) {
                 return "超时登记：源文件不可读";
@@ -248,7 +315,10 @@ public final class CommandArtifactRegistrar {
             return;
         }
         ControlPlaneRuntime rt = ControlPlaneBootstrap.runtime();
-        ArtifactStore store = rt == null ? null : rt.artifacts();
+        pump(rt == null ? null : rt.artifacts());
+    }
+
+    static synchronized void pump(ArtifactStore store) {
         if (store == null) {
             return;
         }
@@ -256,6 +326,30 @@ public final class CommandArtifactRegistrar {
         while (it.hasNext()) {
             Pending p = it.next();
             p.ticks++;
+            boolean failed = false;
+            try {
+                failed = p.failed();
+            } catch (Throwable t) {
+                CpLog.warn("[SDE][CP] 延迟登记失败态判定异常（%s）: %s", p.describe(), String.valueOf(t));
+            }
+            if (failed) {
+                it.remove();
+                try {
+                    ArtifactStore.Run run = store.findRun(p.runId);
+                    if (run != null) {
+                        emit(
+                            run,
+                            EventStream.LEVEL_WARN,
+                            p,
+                            "延迟登记中止（未登记场景文件）: " + p.failureReason(),
+                            null,
+                            "failed");
+                    }
+                } catch (Throwable t) {
+                    CpLog.warn("[SDE][CP] 延迟登记失败事件写入异常（%s）: %s", p.describe(), String.valueOf(t));
+                }
+                continue;
+            }
             boolean ready;
             try {
                 ready = p.ready();
@@ -297,8 +391,7 @@ public final class CommandArtifactRegistrar {
                     continue;
                 }
                 try {
-                    byte[] b = Files.readAllBytes(f.toPath());
-                    ArtifactStore.Artifact a = store.writeArtifact(run, rf.relPath + "/" + n, b, roleOf(n));
+                    ArtifactStore.Artifact a = store.registerCommandArtifact(run, rf.relPath + "/" + n, roleOf(n));
                     emit(run, EventStream.LEVEL_INFO, p, "注册表已登记: " + a.path(), a, phase);
                     registered++;
                 } catch (Exception e) {
@@ -308,10 +401,10 @@ public final class CommandArtifactRegistrar {
         } else {
             byte[] b = p.bytes();
             if (b == null || b.length == 0) {
-                emit(run, EventStream.LEVEL_WARN, p, "延迟登记失败：源文件不可读", null, phase);
+                emit(run, EventStream.LEVEL_WARN, p, note != null ? note : "延迟登记失败：源文件不可读（未登记旧文件）", null, phase);
                 return;
             }
-            ArtifactStore.Artifact a = store.writeArtifact(run, p.relPath, b, p.role);
+            ArtifactStore.Artifact a = store.writeCommandArtifact(run, p.relPath, b, p.role);
             emit(
                 run,
                 EventStream.LEVEL_INFO,
@@ -356,6 +449,9 @@ public final class CommandArtifactRegistrar {
             data.addProperty("runId", run.runId());
             data.addProperty("deferred", true);
             data.addProperty("phase", phase);
+            if (p instanceof SceneFile && ((SceneFile) p).exportId() > 0) {
+                data.addProperty("exportId", ((SceneFile) p).exportId());
+            }
             if (a != null) {
                 data.addProperty("path", a.path());
                 data.addProperty("sha256", a.sha256());

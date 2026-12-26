@@ -114,11 +114,54 @@ public class AngelicaChestCacheToggleTest {
         assertTrue("异常路径必须在 finally 里还原", FakeConfig.enableTESRChestCache);
     }
 
+    @Test
+    public void runWithCacheDisabledTogglesRuntimeProviderDispatchAndSkipsStartupOnlyFlags() throws Exception {
+        FakeAngelica22Config.enableTESRChestCache = true;
+        FakeAngelica22Config.enableTESRJarCache = true;
+        FakeAngelica22Config.enableTESRBeaconCache = true;
+        FakeAngelica22Config.enableTESRProviderDispatch = true;
+        AngelicaChestCacheToggle.setFieldForTesting(FakeAngelica22Config.class.getField("enableTESRChestCache"));
+
+        try {
+            AngelicaChestCacheToggle.runWithCacheDisabled(TogglePresence.PRESENT, new Runnable() {
+
+                @Override
+                public void run() {
+                    assertFalse("主箱子开关窗口内应关闭", FakeAngelica22Config.enableTESRChestCache);
+                    assertFalse("运行期读取的 provider 分发开关窗口内应关闭", FakeAngelica22Config.enableTESRProviderDispatch);
+                    assertTrue("仅启动期生效的罐子开关不应做无效拨动", FakeAngelica22Config.enableTESRJarCache);
+                    assertTrue("仅启动期生效的信标开关不应做无效拨动", FakeAngelica22Config.enableTESRBeaconCache);
+                    throw new IllegalStateException("boom");
+                }
+            });
+            fail("expected exception");
+        } catch (IllegalStateException expected) {
+            // 预期
+        }
+
+        assertTrue("主箱子开关应在 finally 还原", FakeAngelica22Config.enableTESRChestCache);
+        assertTrue("provider 分发开关应在 finally 还原", FakeAngelica22Config.enableTESRProviderDispatch);
+        assertTrue(FakeAngelica22Config.enableTESRJarCache);
+        assertTrue(FakeAngelica22Config.enableTESRBeaconCache);
+    }
+
     /** 字段替身：公有静态 boolean，和真实开关的签名一致。 */
     public static final class FakeConfig {
 
         public static boolean enableTESRChestCache = true;
 
         public static int notABoolean = 0;
+    }
+
+    /** Angelica 2.2+ 多开关配置替身。 */
+    public static final class FakeAngelica22Config {
+
+        public static boolean enableTESRChestCache = true;
+
+        public static boolean enableTESRJarCache = true;
+
+        public static boolean enableTESRBeaconCache = true;
+
+        public static boolean enableTESRProviderDispatch = true;
     }
 }

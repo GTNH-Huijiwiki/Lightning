@@ -11,7 +11,9 @@ import net.minecraft.util.ChatComponentText;
 import net.minecraft.world.World;
 
 import com.lightning.mod.core.session.ExportSession;
+import com.lightning.mod.core.session.SceneExportTracker;
 import com.lightning.mod.network.SdeNetwork;
+import com.lightning.mod.network.packet.PacketEnrichExportedScene;
 import com.lightning.mod.server.SdePermissions;
 
 public class ItemSdeSelectionTool extends Item {
@@ -96,11 +98,25 @@ public class ItemSdeSelectionTool extends Item {
             String name = getExportName(stack);
             s.setOutputName(name);
             s.record(mp);
-            String path = s.exportToFile();
-            java.io.File outFile = new java.io.File(path);
-            byte[] payload = java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(path));
-            SdeNetwork.sendEnrichExportedScene(mp, outFile.getName(), payload, false);
-            mp.addChatMessage(new ChatComponentText("SDE: 已导出 " + name + " → " + outFile.getName()));
+            ExportSession.ScanExport scan = s.buildScanExport();
+            if (scan.utf8Bytes.length > PacketEnrichExportedScene.MAX_PAYLOAD) {
+                throw new IllegalStateException(
+                    "扫描中间态体积（" + scan.utf8Bytes.length
+                        + " 字节）超过单包传输上限（"
+                        + PacketEnrichExportedScene.MAX_PAYLOAD
+                        + " 字节），请缩小选区或减少帧数");
+            }
+            if (!SdeNetwork.isReady()) {
+                throw new IllegalStateException("网络通道未初始化，无法投递客户端烘焙导出");
+            }
+            SceneExportTracker.Record exportRec = SceneExportTracker.begin(scan.fileName);
+            try {
+                SdeNetwork.sendEnrichExportedScene(mp, exportRec.id(), scan.fileName, scan.utf8Bytes, false);
+            } catch (RuntimeException ex) {
+                SceneExportTracker.markSendFailed(exportRec, ex.getMessage());
+                throw ex;
+            }
+            mp.addChatMessage(new ChatComponentText("SDE: 已提交客户端烘焙导出 " + name + " → " + scan.fileName));
         } catch (Exception e) {
             mp.addChatMessage(new ChatComponentText("SDE 导出失败: " + e.getMessage()));
         }

@@ -141,8 +141,13 @@ export async function documentLoadPipeline(
   bindingRef: DocumentBindingRef,
   sourceId: DocumentSourceId,
   loadResult: DocumentLoadResult,
+  isCurrent?: () => boolean,
 ): Promise<void> {
   const result = await ctx.main.registries.parsers.detectAndParse(loadResult.raw)
+  if (isCurrent && !isCurrent()) {
+    ctx.log.warn('场景加载', '当前文档已变化，已取消重新载入。')
+    return
+  }
   if (result.document) {
     // 经唯一写入口（存在性镜像），随后 `adoptLoadedDocument` 装配内容。
     ctx.setDocument(result.document)

@@ -15,5 +15,10 @@ export function isEnvelopeDoc(doc: unknown): boolean {
 export function isMultipartIndex(doc: unknown): boolean {
   if (!doc || typeof doc !== 'object') return false
   const d = doc as Record<string, unknown>
-  return d.documentFormat === MULTIPART && typeof d.partCount === 'number' && d.partCount > 0
+  return (
+    d.documentFormat === MULTIPART &&
+    typeof d.partCount === 'number' &&
+    Number.isInteger(d.partCount) &&
+    d.partCount > 0
+  )
 }

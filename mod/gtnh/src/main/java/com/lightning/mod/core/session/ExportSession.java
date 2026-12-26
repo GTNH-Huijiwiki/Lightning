@@ -325,7 +325,9 @@ public final class ExportSession {
 
     public void setOutputName(String name) {
         synchronized (LOCK) {
-            if (name != null && !name.isEmpty()) outputName = name;
+            if (name != null && !name.isEmpty()) {
+                outputName = ExportSceneWriter.requireSafeBaseName(name);
+            }
         }
     }
 
@@ -863,35 +865,30 @@ public final class ExportSession {
         }
     }
 
+    /** 服务端仅生成文件名与扫描数据，最终路径由接收数据的客户端决定。 */
+    public static final class ScanExport {
+
+        public final String fileName;
+        public final byte[] utf8Bytes;
+
+        ScanExport(String fileName, byte[] utf8Bytes) {
+            this.fileName = fileName;
+            this.utf8Bytes = utf8Bytes;
+        }
+    }
+
     /**
-     * 写出结构 JSON 到 {@code structure_exports}（仅场景数据；注册表请用 {@link #requestRegistryDump()}）。
-     *
+     * 在内存中生成扫描中间态 JSON 与目标文件名，<b>不触碰磁盘上已有的同名成品</b>。
      * <p>
-     * <b>产物路径事实</b>：这里是<b>CWD 相对路径</b>
-     * {@code structure_exports/}，而 {@code runClient} 下进程 CWD 恰等于 {@code mcDataDir}，
-     * 于是它与客户端 enrich 写的 {@code new File(mcDataDir,"structure_exports")}（{@code MeshCaptureService}）
-     * <b>指向同一目录、同一文件</b>——服务端先写、客户端随后覆盖。
-     *
-     * <p>
-     * <b>本版改动（口径）</b>：本方法现在把「帧集合 → 文档」与「文档 → 字节」两段交给
-     * {@link ExportSceneWriter}（<b>唯一</b>实现），并用 {@link ExportSceneWriter.Shape#AUTO} 形态，
-     * 使本命令通道的行为<b>逐字节不变</b>——{@code AUTO} 就是原来的隐函数
-     * （{@code frameJson.size()==1 && containsKey(0)} → 单结构；否则 World 多帧）。
-     * cp 通道（{@code export.scene}）走同一个写入器，但形态恒 {@code world}（形态统一），
-     * 且落点是它自己的 run 目录、带哈希登记（单一归属）。
-     *
-     * <p>
-     * 老路径 {@code structure_exports/} 目前<b>只服务尚未搬迁的命令通道</b>，其删除另行安排。
+     * 命令与工具导出统一走本入口：先将扫描数据发给客户端烘焙并完成 Envelope 体积校验，
+     * 终态就绪后再原子替换 {@code structure_exports/<name>.json}，避免烘焙/超限失败破坏已有成品。
      */
-    public String exportToFile() throws IOException {
+    public ScanExport buildScanExport() {
         synchronized (LOCK) {
-            File dir = new File("structure_exports");
-            if (!dir.exists() && !dir.mkdirs()) {
-                throw new IOException("无法创建目录: " + dir.getAbsolutePath());
-            }
             if (frameJson.isEmpty()) {
                 throw new IllegalStateException("无缓冲数据，请先 record");
             }
+            String safeFileName = ExportSceneWriter.safeExportJsonFileName(outputName);
             ExportSceneWriter.Meta meta = new ExportSceneWriter.Meta();
             meta.structureId = structureId;
             meta.label = structureId;
@@ -906,8 +903,18 @@ public final class ExportSession {
             }
             // 命令通道：不传 provenance/exportId ⇒ 产物正文与搬迁前逐字节一致（有单测锁这一点）
             JsonObject doc = ExportSceneWriter.buildDocument(meta, bodies, ExportSceneWriter.Shape.AUTO, null, null);
-            String json = GSON.toJson(doc);
-            File out = ExportSceneWriter.writeTextTo(dir, outputName, json);
+            byte[] utf8 = GSON.toJson(doc)
+                .getBytes(StandardCharsets.UTF_8);
+            return new ScanExport(safeFileName, utf8);
+        }
+    }
+
+    /** 直接保存扫描中间态的旧接口。游戏命令通过 {@link #buildScanExport()} 向客户端投递。 */
+    public String exportToFile() throws IOException {
+        synchronized (LOCK) {
+            ScanExport scan = buildScanExport();
+            File dir = new File("structure_exports");
+            File out = ExportSceneWriter.writeJsonFile(dir, scan.fileName, scan.utf8Bytes);
             return out.getAbsolutePath();
         }
     }

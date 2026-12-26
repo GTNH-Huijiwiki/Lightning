@@ -141,19 +141,23 @@ public final class MultipartNbtStateUtil {
         if (!DIAGNOSED_READ_NBT_NOT_OVERRIDDEN.add(className)) {
             return; // Already diagnosed
         }
-        try {
-            Method m = te.getClass()
-                .getMethod("readFromNBT", NBTTagCompound.class);
-            if (m.getDeclaringClass() == TileEntity.class) {
-                FMLLog.warning(
-                    "[SDE] TE %s does NOT override readFromNBT(NBTTagCompound). "
-                        + "TE state swap during mesh capture may be ineffective. "
-                        + "If rendering appears stuck on current world state, "
-                        + "this TE needs a dedicated state-swap strategy (see MultipartNbtStateUtil pattern).",
-                    className);
+        Method m = null;
+        for (String name : new String[] { "readFromNBT", "func_145839_a" }) {
+            try {
+                m = te.getClass()
+                    .getMethod(name, NBTTagCompound.class);
+                break;
+            } catch (NoSuchMethodException ignored) {
+                /* try SRG fallback */
             }
-        } catch (NoSuchMethodException ignored) {
-            /* TileEntity always has readFromNBT; shouldn't happen */
+        }
+        if (m != null && m.getDeclaringClass() == TileEntity.class) {
+            FMLLog.warning(
+                "[SDE] TE %s does NOT override readFromNBT(NBTTagCompound). "
+                    + "TE state swap during mesh capture may be ineffective. "
+                    + "If rendering appears stuck on current world state, "
+                    + "this TE needs a dedicated state-swap strategy (see MultipartNbtStateUtil pattern).",
+                className);
         }
     }
 

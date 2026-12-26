@@ -3,14 +3,19 @@ package com.lightning.mod.client.controlplane.core;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
+import java.util.regex.Pattern;
 
 import com.google.gson.JsonArray;
 import com.google.gson.JsonObject;
@@ -34,6 +39,9 @@ public final class ArtifactStore {
 
     /** 单个产物 {@code path} 字段的合法形态。 */
     private static final String RUN_ID_PATTERN = "[A-Za-z0-9._-]+";
+
+    /** 跨平台保留同一目录名，兼顾 Windows 忽略大小写、末尾点和空格的路径别名。 */
+    private static final Pattern COMMAND_DIR = Pattern.compile("cmd-exec[. ]*", Pattern.CASE_INSENSITIVE);
 
     /** 一个产物的登记项。 */
     public static final class Artifact {
@@ -92,6 +100,7 @@ public final class ArtifactStore {
         private final Path dir;
         private final String createdAt;
         private final Map<String, Artifact> artifacts = new LinkedHashMap<String, Artifact>();
+        private final Set<Path> reservedPaths = new HashSet<Path>();
 
         Run(String runId, String caseId, long jobSeq, Path dir, String createdAt) {
             this.runId = runId;
@@ -134,6 +143,17 @@ public final class ArtifactStore {
         /** 取单个已登记产物，未登记返回 null。 */
         public Artifact artifact(String path) {
             return path == null ? null : artifacts.get(path);
+        }
+
+        /**
+         * 命令产物在回报路径前先占位，避免已回报、尚未写入的任务互相覆盖。
+         * 占位只在本 run 内有效，不生成文件或清单项。失败和超时后也不复用已回报的路径。
+         */
+        public boolean reserveArtifactPath(String relPath) {
+            Path target = resolveOutput(dir, relPath, true);
+            synchronized (artifacts) {
+                return !artifacts.containsKey(normalizeRel(relPath)) && !Files.exists(target) && reservedPaths.add(target);
+            }
         }
 
         /** 产物清单数组。 */
@@ -281,12 +301,36 @@ public final class ArtifactStore {
         }
         Path base = runDir.toAbsolutePath()
             .normalize();
-        Path full = base.resolve(unified)
-            .normalize();
+        Path full;
+        try {
+            full = base.resolve(unified)
+                .normalize();
+        } catch (InvalidPathException e) {
+            throw CpException.param("产物路径非法", "path", e.getReason());
+        }
         if (!full.startsWith(base)) {
             throw CpException.param("产物路径非法", "path", "越出 run 目录: " + relPath);
         }
         return full;
+    }
+
+    /**
+     * 命令导出与注册表共用 run 根下的 cmd-exec/。按实际落点隔离，不能用可自定义的 role 判断写入方。
+     * 读产物、判据及证据只引用路径，仍走 {@link #resolveInRun}。
+     */
+    static Path resolveOutput(Path dir, String relPath, boolean command) {
+        Path target = resolveInRun(dir, relPath);
+        String first = dir.toAbsolutePath()
+            .normalize()
+            .relativize(target)
+            .getName(0)
+            .toString();
+        boolean reserved = COMMAND_DIR.matcher(first)
+            .matches();
+        if (command != reserved) {
+            throw CpException.param("产物路径非法", "path", "run 根目录下的 cmd-exec/ 专用于命令产物，步骤记录请另选路径");
+        }
+        return target;
     }
 
     /**
@@ -334,21 +378,34 @@ public final class ArtifactStore {
      * @throws CpException CP-IO-001：写入失败
      */
     public Artifact writeArtifact(Run run, String relPath, byte[] data, String role) {
+        return writeArtifact(run, relPath, data, role, false);
+    }
+
+    /** 仅供命令通道把导出快照写入 cmd-exec/，声明路径后若已有同名文件则保留原件。 */
+    public Artifact writeCommandArtifact(Run run, String relPath, byte[] data, String role) {
+        return writeArtifact(run, relPath, data, role, true);
+    }
+
+    private Artifact writeArtifact(Run run, String relPath, byte[] data, String role, boolean command) {
         if (run == null) {
             throw new CpException(ErrorCodes.IO, "run 不存在", null, 500);
         }
         byte[] bytes = data == null ? new byte[0] : data;
-        Path target = resolveInRun(run.dir, relPath);
+        Path target = resolveOutput(run.dir, relPath, command);
         try {
             Path parent = target.getParent();
             if (parent != null) {
                 Files.createDirectories(parent);
             }
-            Files.write(target, bytes);
+            if (command) {
+                Files.write(target, bytes, StandardOpenOption.CREATE_NEW);
+            } else {
+                Files.write(target, bytes);
+            }
         } catch (IOException e) {
             throw CpException.io("写产物失败: " + relPath, e);
         }
-        return register(run, relPath, bytes.length, Hashing.sha256Hex(bytes), role);
+        return record(run, relPath, bytes.length, Hashing.sha256Hex(bytes), role);
     }
 
     /** 写 UTF-8 文本产物并登记。 */
@@ -362,7 +419,16 @@ public final class ArtifactStore {
      * @throws CpException CP-IO-001：文件不存在或不可读
      */
     public Artifact registerArtifact(Run run, String relPath, String role) {
-        Path target = resolveInRun(run.dir, relPath);
+        return registerArtifact(run, relPath, role, false);
+    }
+
+    /** 仅供命令通道登记客户端已经写入 cmd-exec/ 的注册表，不重复写文件。 */
+    public Artifact registerCommandArtifact(Run run, String relPath, String role) {
+        return registerArtifact(run, relPath, role, true);
+    }
+
+    private Artifact registerArtifact(Run run, String relPath, String role, boolean command) {
+        Path target = resolveOutput(run.dir, relPath, command);
         if (!Files.isRegularFile(target)) {
             throw new CpException(ErrorCodes.IO, "产物不存在: " + relPath, null, 404);
         }
@@ -372,7 +438,7 @@ public final class ArtifactStore {
         } catch (IOException e) {
             throw CpException.io("读取产物大小失败: " + relPath, e);
         }
-        return register(run, relPath, size, Hashing.sha256Hex(target), role);
+        return record(run, relPath, size, Hashing.sha256Hex(target), role);
     }
 
     /**
@@ -386,8 +452,11 @@ public final class ArtifactStore {
         if (run == null) {
             throw new CpException(ErrorCodes.IO, "run 不存在", null, 500);
         }
-        // 仅做防穿越校验，不要求文件此刻存在（允许先登记后落盘）
-        resolveInRun(run.dir, relPath);
+        resolveOutput(run.dir, relPath, false);
+        return record(run, relPath, bytes, sha256, role);
+    }
+
+    private Artifact record(Run run, String relPath, long bytes, String sha256, String role) {
         Artifact a = new Artifact(normalizeRel(relPath), bytes, sha256, role);
         synchronized (run.artifacts) {
             run.artifacts.put(a.path(), a);

@@ -2,14 +2,17 @@
 
 export interface MwApiRequestResult {
   error?: { code?: string; info?: string }
-  edit?: { result?: string; newrevid?: number }
+  edit?: { result?: string; newrevid?: number; nochange?: boolean | '' }
   delete?: { title?: string }
   query?: {
+    normalized?: Array<{ from: string; to: string }>
     pages?: Record<
       string,
       {
         title?: string
-        missing?: boolean
+        pageid?: number
+        missing?: boolean | ''
+        invalid?: boolean | ''
         revisions?: Array<{
           revid?: number
           slots?: { main?: { '*'?: string } }
